@@ -138,9 +138,6 @@ func newRegistry(primaryID, primaryImage, localArch string, extra map[string]Tem
 		if template.Arch == "" {
 			return nil, fmt.Errorf("template %q needs an architecture: the gateway has no local worker", id)
 		}
-		if template.shaped() && template.Image == "" {
-			return nil, fmt.Errorf("template %q has its own VM shape (cpus, memory-mib), which only the gateway's local worker serves: register it with an image", id)
-		}
 		if template.Image != "" && template.Arch != localArch {
 			return nil, fmt.Errorf("template %q has an image for the local worker, which runs %q, but requires %s", id, localArch, template.Arch)
 		}
@@ -363,9 +360,33 @@ func Images(primaryImage string, templates map[string]Template) []string {
 	return images
 }
 
-// TemplateShapes lists the VM shapes, other than the local worker's own
-// (cpus, memoryMiB), that registered templates with an image give the local
-// worker's VMs. A template's unset field is the worker's.
+// shape resolves the template's VM shape on a worker of shape (cpus,
+// memoryMiB): each field it does not set is the worker's.
+func (t Template) shape(cpus, memoryMiB int) vm.Shape {
+	return vm.Shape{CPUs: cmp.Or(t.CPUs, cpus), MemoryMiB: cmp.Or(t.MemoryMiB, memoryMiB)}
+}
+
+// ValidateTemplateShapes checks what a template's own VM shape needs before
+// any driver starts (a refused restart must not touch surviving guests): an
+// image, as only the local worker serves it, and an ID other than the local
+// primary template's, which always runs at -cpus and -memory-mib.
+func ValidateTemplateShapes(primaryID string, templates map[string]Template) error {
+	for _, id := range slices.Sorted(maps.Keys(templates)) {
+		switch template := templates[id]; {
+		case !template.shaped():
+		case primaryID != "" && id == primaryID:
+			return fmt.Errorf("template %q is the local gitmoot-strict template, which runs at -cpus and -memory-mib; register another template ID for its own VM shape", id)
+		case template.Image == "":
+			return fmt.Errorf("template %q has its own VM shape (cpus, memory-mib), which only the gateway's local worker serves: register it with an image", id)
+		}
+	}
+	return nil
+}
+
+// TemplateShapes lists, once each, the VM shapes registered templates with
+// their own give the local worker's VMs on a host of shape (cpus,
+// memoryMiB), the host's own included when a template resolves to it, so a
+// driver can check every shape a create may ask for.
 func TemplateShapes(cpus, memoryMiB int, templates map[string]Template) []vm.Shape {
 	var shapes []vm.Shape
 	for _, id := range slices.Sorted(maps.Keys(templates)) {
@@ -373,8 +394,7 @@ func TemplateShapes(cpus, memoryMiB int, templates map[string]Template) []vm.Sha
 		if !template.shaped() || template.Image == "" {
 			continue
 		}
-		shape := vm.Shape{CPUs: cmp.Or(template.CPUs, cpus), MemoryMiB: cmp.Or(template.MemoryMiB, memoryMiB)}
-		if shape != (vm.Shape{CPUs: cpus, MemoryMiB: memoryMiB}) && !slices.Contains(shapes, shape) {
+		if shape := template.shape(cpus, memoryMiB); !slices.Contains(shapes, shape) {
 			shapes = append(shapes, shape)
 		}
 	}
