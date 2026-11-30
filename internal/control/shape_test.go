@@ -101,17 +101,25 @@ func TestShapedTemplateOnlyOnLocalWorker(t *testing.T) {
 	if n := remote.driver.count(); n != 1 {
 		t.Fatalf("plain template: remote ran %d VMs", n)
 	}
-	for _, entry := range readCapacity(t, s).Templates {
-		switch entry.TemplateID {
-		case "sandboxd-small":
-			if entry.TotalSlots != 1 || entry.FreeSlots != 0 || entry.CPUs != 1 || entry.MemoryMiB != 256 {
-				t.Fatalf("shaped template capacity %+v", entry)
-			}
-		case "sandboxd-base":
-			if entry.TotalSlots != 5 || entry.FreeSlots != 3 || entry.CPUs != 0 || entry.MemoryMiB != 0 {
-				t.Fatalf("plain template capacity %+v", entry)
-			}
-		}
+	capacity := readCapacity(t, s)
+	templates := map[string]templateCapacity{}
+	for _, entry := range capacity.Templates {
+		templates[entry.TemplateID] = entry
+	}
+	if entry, ok := templates["sandboxd-small"]; !ok || entry.TotalSlots != 1 || entry.FreeSlots != 0 || entry.CPUs != 1 || entry.MemoryMiB != 256 {
+		t.Fatalf("shaped template capacity %+v (listed %v)", entry, ok)
+	}
+	if entry, ok := templates["sandboxd-base"]; !ok || entry.TotalSlots != 5 || entry.FreeSlots != 3 || entry.CPUs != 0 || entry.MemoryMiB != 0 {
+		t.Fatalf("plain template capacity %+v (listed %v)", entry, ok)
+	}
+	// The enrolled worker reports the shaped template as refused, not served.
+	i := slices.IndexFunc(capacity.Workers, func(w workerCapacity) bool { return w.WorkerID == remote.id })
+	if i < 0 {
+		t.Fatalf("remote worker missing from capacity %+v", capacity.Workers)
+	}
+	if worker := capacity.Workers[i]; slices.Contains(worker.Templates, "sandboxd-small") ||
+		worker.RefusedTemplates["sandboxd-small"] == "" || !slices.Contains(worker.Templates, "sandboxd-base") {
+		t.Fatalf("remote worker capacity %+v", worker)
 	}
 }
 
