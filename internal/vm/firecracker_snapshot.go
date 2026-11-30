@@ -1271,7 +1271,7 @@ func (d *FirecrackerDriver) unusedSnapshot(name string, now time.Time) (why stri
 		return stale, 0
 	}
 	limit, reason := fcSnapshotServedIdle, ""
-	if meta.CPUs != d.cfg.CPUs || meta.MemoryMiB != d.cfg.MemoryMiB {
+	if shape := (Shape{meta.CPUs, meta.MemoryMiB}); shape != (Shape{d.cfg.CPUs, d.cfg.MemoryMiB}) && !slices.Contains(d.cfg.TemplateShapes, shape) {
 		limit, reason = fcSnapshotIdle, "this host serves another VM shape, and "
 	}
 	// The directory's time is its last use: the build, or a restore.

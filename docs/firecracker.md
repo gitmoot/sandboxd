@@ -438,7 +438,8 @@ the same image and shape (`#46`):
   deleted when a VM ends, after a build and at startup, together with
   anything an interrupted build left. Any other snapshot is deleted once no
   VM uses it and none was built or restored from it for a day, or for an
-  hour when it is of another shape than `-cpus`/`-memory-mib` (say, from
+  hour when it is of a shape the host does not serve: neither
+  `-cpus`/`-memory-mib` nor a template's own `cpus`/`memory-mib` (say, from
   before they changed). Whether a template still asks for a snapshot's
   image, envd and hardening is the gateway's to know, so none is kept for
   good.
@@ -829,6 +830,9 @@ The daemon must run as root (jailer, namespaces, nftables). `-max-vms`
 defaults to 2 for this driver, with at most 64 slots. `-slot`, `-pin-image`,
 `-pf-socket` and the model relay flags are Apple-only, and the Firecracker
 driver rejects them. The other `-fc-*` flags are listed in `sandboxd -h`.
+`-cpus` and `-memory-mib` size every VM unless a template registered with
+an image carries its own `cpus=<n>`/`memory-mib=<n>`
+([VM shape per template](compatibility.md#template-registry-and-profiles)).
 
 For the stock E2B SDKs, also register an `e2b` template on the E2B base
 image and give the daemon the token secret those templates need (a 0600

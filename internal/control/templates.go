@@ -2,9 +2,11 @@ package control
 
 import (
 	"bytes"
+	"cmp"
 	"errors"
 	"fmt"
 	"maps"
+	"math"
 	"os"
 	"regexp"
 	"slices"
@@ -64,6 +66,16 @@ type Template struct {
 	// when set, is then run as root until it exits 0 before the create
 	// returns. e2b templates only.
 	StartCmd, ReadyCmd string
+	// CPUs and MemoryMiB, when nonzero, replace the local worker's -cpus and
+	// -memory-mib for this template's VMs (each independently). Such a
+	// template runs on the gateway's local worker only: an enrolled worker
+	// serves its one declared shape.
+	CPUs, MemoryMiB int
+}
+
+// shaped reports whether the template carries its own VM shape.
+func (t Template) shaped() bool {
+	return t.CPUs != 0 || t.MemoryMiB != 0
 }
 
 // entry is a registered template with its ID.
@@ -126,6 +138,9 @@ func newRegistry(primaryID, primaryImage, localArch string, extra map[string]Tem
 		if template.Arch == "" {
 			return nil, fmt.Errorf("template %q needs an architecture: the gateway has no local worker", id)
 		}
+		if template.shaped() && template.Image == "" {
+			return nil, fmt.Errorf("template %q has its own VM shape (cpus, memory-mib), which only the gateway's local worker serves: register it with an image", id)
+		}
 		if template.Image != "" && template.Arch != localArch {
 			return nil, fmt.Errorf("template %q has an image for the local worker, which runs %q, but requires %s", id, localArch, template.Arch)
 		}
@@ -149,6 +164,9 @@ func (t Template) validate(id string) error {
 	}
 	if t.Arch != "" && !validArch(t.Arch) {
 		return fmt.Errorf("template %q must name an arm64 or amd64 architecture", id)
+	}
+	if t.CPUs < 0 || t.MemoryMiB < 0 || t.CPUs > math.MaxInt32 || t.MemoryMiB > math.MaxInt32 {
+		return fmt.Errorf("template %q: cpus and memory-mib must be positive", id)
 	}
 	if t.Image != "" && (t.Image[0] == '-' || strings.IndexFunc(t.Image, func(r rune) bool { return r <= ' ' || r == 0x7f || r == ',' }) >= 0) {
 		return fmt.Errorf("invalid image %q for template %q", t.Image, id)
@@ -220,13 +238,14 @@ func rowProfile(profile string) Profile {
 // ParseTemplate parses one operator registration:
 //
 //	id=<id>[,arch=arm64|amd64][,image=<ref>][,profile=gitmoot-strict|e2b][,alias=<name>]...[,envd-version=X.Y.Z]
-//	  [,port=<n>]...[,start-cmd=<command>][,ready-cmd=<command>][,hardened=true|false]
+//	  [,port=<n>]...[,start-cmd=<command>][,ready-cmd=<command>][,hardened=true|false][,cpus=<n>][,memory-mib=<n>]
 //
 // The profile defaults to gitmoot-strict and the architecture to the local
 // worker's. Without an image only enrolled workers can serve the template.
 // With a non-empty fixedImage (a driver with a single image) the image key
 // may be omitted and must otherwise equal it. Ports and commands are e2b
-// only; commands cannot contain commas.
+// only; commands cannot contain commas. cpus and memory-mib give the template
+// its own VM shape on the local worker (see Template).
 func ParseTemplate(spec, fixedImage string) (string, Template, error) {
 	var id string
 	template := Template{Image: fixedImage}
@@ -261,6 +280,16 @@ func ParseTemplate(spec, fixedImage string) (string, Template, error) {
 				return "", Template{}, fmt.Errorf("template hardened %q is not true or false", value)
 			}
 			template.Hardened = value == "true"
+		case "cpus", "memory-mib":
+			n, err := strconv.Atoi(value)
+			if err != nil || strconv.Itoa(n) != value || n < 1 {
+				return "", Template{}, fmt.Errorf("template %s %q is not a positive number", key, value)
+			}
+			if key == "cpus" {
+				template.CPUs = n
+			} else {
+				template.MemoryMiB = n
+			}
 		case "port":
 			port, err := strconv.Atoi(value)
 			if err != nil || strconv.Itoa(port) != value {
@@ -332,6 +361,24 @@ func Images(primaryImage string, templates map[string]Template) []string {
 		}
 	}
 	return images
+}
+
+// TemplateShapes lists the VM shapes, other than the local worker's own
+// (cpus, memoryMiB), that registered templates with an image give the local
+// worker's VMs. A template's unset field is the worker's.
+func TemplateShapes(cpus, memoryMiB int, templates map[string]Template) []vm.Shape {
+	var shapes []vm.Shape
+	for _, id := range slices.Sorted(maps.Keys(templates)) {
+		template := templates[id]
+		if !template.shaped() || template.Image == "" {
+			continue
+		}
+		shape := vm.Shape{CPUs: cmp.Or(template.CPUs, cpus), MemoryMiB: cmp.Or(template.MemoryMiB, memoryMiB)}
+		if shape != (vm.Shape{CPUs: cpus, MemoryMiB: memoryMiB}) && !slices.Contains(shapes, shape) {
+			shapes = append(shapes, shape)
+		}
+	}
+	return shapes
 }
 
 // ReadTokenSecret reads the envd token secret: a regular file readable only

@@ -748,7 +748,7 @@ func (s *Service) create(w http.ResponseWriter, r *http.Request) {
 	row := store.Row{ID: "sandboxd-" + idBytes, TokenHash: hash[:], Metadata: string(metadata), JobID: owner.job,
 		TemplateID: template.ID, Profile: string(ProfileStrict), Attempt: owner.attempt, Generation: owner.generation,
 		Fence: request.Metadata["daemon_fencing_token"], Started: started, Ends: started.Add(ttl)}
-	if err := s.launch(r.Context(), &row, placement{}); err != nil {
+	if err := s.launch(r.Context(), &row, placement{cpus: template.CPUs, memoryMiB: template.MemoryMiB}); err != nil {
 		var refusal *refusal
 		if errors.As(err, &refusal) {
 			apiError(w, refusal.status, refusal.message)

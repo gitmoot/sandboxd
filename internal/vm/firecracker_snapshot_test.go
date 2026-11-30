@@ -884,6 +884,41 @@ func TestFirecrackerSnapshotOfServedShapeKept(t *testing.T) {
 	}
 }
 
+// A template registered with its own shape is served too: its snapshot is
+// kept as long as one of -cpus/-memory-mib, and a shape out of range is a
+// startup error rather than a failed create.
+func TestFirecrackerSnapshotOfTemplateShapeKept(t *testing.T) {
+	d, host, cfg := newSnapshotFirecracker(t, func(c *FirecrackerConfig) {
+		c.CPUs, c.MemoryMiB, c.TemplateShapes = 2, 1024, []Shape{{CPUs: 1, MemoryMiB: 512}}
+	})
+	ctx := context.Background()
+	small := Spec{ID: fcTestID, Image: cfg.Images[0], Network: "sbx0", CPUs: 1, MemoryMiB: 512}
+	if _, err := d.Create(ctx, small); err != nil {
+		t.Fatal(err)
+	}
+	waitBuild(t, d)
+	if err := d.Destroy(ctx, fcTestID); err != nil {
+		t.Fatal(err)
+	}
+	dir := d.snapshotDir(snapshotName(t, d, small))
+	unused := time.Now().Add(-2 * time.Hour)
+	if err := os.Chtimes(dir, unused, unused); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.Arm(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(dir); err != nil {
+		t.Fatalf("snapshot of a template's shape: %v", err)
+	}
+	for _, bad := range []Shape{{CPUs: 0, MemoryMiB: 512}, {CPUs: 1, MemoryMiB: 64}, {CPUs: 33, MemoryMiB: 512}} {
+		cfg.TemplateShapes = []Shape{bad}
+		if _, err := newFirecrackerDriver(cfg, host); err == nil {
+			t.Errorf("template shape %+v accepted", bad)
+		}
+	}
+}
+
 // A template's profile can change at a restart while its image and shape
 // do not; here it became hardened. Its plain snapshot is still current and
 // of the shape the host serves, but no create asks for it again: once no
