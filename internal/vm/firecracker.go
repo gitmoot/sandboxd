@@ -401,6 +401,7 @@ func newFirecrackerDriver(cfg FirecrackerConfig, host fcHost) (*FirecrackerDrive
 	}
 	cfg.Images = slices.Clone(cfg.Images)
 	cfg.Slots = slices.Clone(cfg.Slots)
+	cfg.TemplateShapes = slices.Clone(cfg.TemplateShapes)
 	cfg.DenyCIDRs = slices.Clone(cfg.DenyCIDRs)
 	d := &FirecrackerDriver{cfg: cfg, images: images, deny4: prefixStrings(deny4), deny6: prefixStrings(deny6), host: host,
 		names: fcInstanceNames(cfg.Instance), firewallEvery: time.Second, lost: make(chan error, 1)}

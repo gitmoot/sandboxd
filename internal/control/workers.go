@@ -649,7 +649,8 @@ func (s *Service) capacity(w http.ResponseWriter, r *http.Request) {
 	for template, registered := range s.templates.byID {
 		entry := templateCapacity{TemplateID: template, Arch: registered.Arch}
 		if registered.shaped() {
-			entry.CPUs, entry.MemoryMiB = cmp.Or(registered.CPUs, s.cfg.CPUs), cmp.Or(registered.MemoryMiB, s.cfg.MemoryMiB)
+			shape := registered.shape(s.cfg.CPUs, s.cfg.MemoryMiB)
+			entry.CPUs, entry.MemoryMiB = shape.CPUs, shape.MemoryMiB
 		}
 		for _, m := range s.workers {
 			if _, ok := m.serves[template]; ok && m.online && (m.local || !registered.shaped()) {

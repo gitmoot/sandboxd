@@ -143,6 +143,9 @@ func Open(ctx context.Context, path string, driver vm.Driver, cfg Config) (*Serv
 	if cfg.Egress != nil && driver == nil {
 		return nil, errors.New("egress policies need a local driver: they are never enforced by an enrolled worker")
 	}
+	if err := ValidateTemplateShapes(cfg.TemplateID, cfg.Templates); err != nil {
+		return nil, err
+	}
 	extra := maps.Clone(cfg.Templates)
 	primaryID, primaryImage, localArch := "", "", ""
 	var members []*member

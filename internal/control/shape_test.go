@@ -115,15 +115,25 @@ func TestShapedTemplateOnlyOnLocalWorker(t *testing.T) {
 	}
 }
 
-// A shape only the local worker can serve needs an image for it.
-func TestOpenRefusesShapedTemplateWithoutImage(t *testing.T) {
-	cfg := mixedConfig(map[string]Template{"remote-only": {Arch: "arm64", CPUs: 1}}, 1)
-	driver := &specDriver{fakeDriver: &fakeDriver{instances: map[string]vm.Instance{}}}
-	if s, err := Open(context.Background(), filepath.Join(t.TempDir(), "ledger.sqlite"), driver, cfg); err == nil || !strings.Contains(err.Error(), "VM shape") {
-		if s != nil {
-			_ = s.Close()
+// A shape only the local worker can serve needs an image for it, and the
+// primary template always runs at -cpus/-memory-mib: both are refused,
+// never silently served at the daemon's shape.
+func TestOpenRefusesUnservableTemplateShape(t *testing.T) {
+	for name, templates := range map[string]map[string]Template{
+		"no image": {"remote-only": {Arch: "arm64", CPUs: 1}},
+		"primary":  {"review-arm64": {Image: "linux-arm64", CPUs: 1, MemoryMiB: 2048}},
+	} {
+		cfg := mixedConfig(templates, 1)
+		if err := ValidateTemplateShapes(cfg.TemplateID, cfg.Templates); err == nil {
+			t.Errorf("%s: validated", name)
 		}
-		t.Fatalf("opened: %v", err)
+		driver := &specDriver{fakeDriver: &fakeDriver{instances: map[string]vm.Instance{}}}
+		if s, err := Open(context.Background(), filepath.Join(t.TempDir(), "ledger.sqlite"), driver, cfg); err == nil || !strings.Contains(err.Error(), "VM shape") {
+			if s != nil {
+				_ = s.Close()
+			}
+			t.Fatalf("%s: opened: %v", name, err)
+		}
 	}
 }
 
@@ -132,12 +142,12 @@ func TestTemplateShapes(t *testing.T) {
 		"a":        {Image: "i", CPUs: 1, MemoryMiB: 2048},
 		"b":        {Image: "i", CPUs: 1, MemoryMiB: 2048}, // same shape once
 		"c":        {Image: "i", MemoryMiB: 4096},          // cpus from the daemon
-		"d":        {Image: "i", CPUs: 2, MemoryMiB: 6144}, // the daemon's own
+		"d":        {Image: "i", CPUs: 2, MemoryMiB: 6144}, // the daemon's own, still checked
 		"e":        {Image: "i"},
 		"no-image": {Arch: "arm64", CPUs: 4},
 	}
 	got := TemplateShapes(2, 6144, templates)
-	if want := []vm.Shape{{CPUs: 1, MemoryMiB: 2048}, {CPUs: 2, MemoryMiB: 4096}}; !slices.Equal(got, want) {
+	if want := []vm.Shape{{CPUs: 1, MemoryMiB: 2048}, {CPUs: 2, MemoryMiB: 4096}, {CPUs: 2, MemoryMiB: 6144}}; !slices.Equal(got, want) {
 		t.Fatalf("shapes %v, want %v", got, want)
 	}
 }

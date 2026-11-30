@@ -106,6 +106,10 @@ func run(ctx context.Context, args []string) (runErr error) {
 	if workerMode && (!local || len(enrolls) != 0 || len(templateArchs) != 0 || *tokenSecretFile != "") {
 		return fmt.Errorf("a -worker-key-file worker serves its own apple or firecracker driver and takes no -enroll, -template-arch or -token-secret-file")
 	}
+	// Before any driver starts: a refused restart must not touch guests.
+	if err := control.ValidateTemplateShapes(*template, registered.Templates); err != nil {
+		return err
+	}
 	for id, registeredTemplate := range registered.Templates {
 		if workerMode && (registeredTemplate.CPUs != 0 || registeredTemplate.MemoryMiB != 0) {
 			return fmt.Errorf("template %q: a -worker-key-file worker serves one VM shape (-cpus, -memory-mib); register cpus and memory-mib on the gateway's local worker", id)
