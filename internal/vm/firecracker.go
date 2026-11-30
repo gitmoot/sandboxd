@@ -123,13 +123,15 @@ type FirecrackerConfig struct {
 	// reason is logged. Off by default: every VM then boots as before.
 	Snapshots bool
 	// CPUs and MemoryMiB are the VM shape this host serves (sandboxd's
-	// -cpus and -memory-mib). A current template snapshot no VM uses is
-	// collected once none was built or restored from for
-	// fcSnapshotServedIdle when it is of that shape, for fcSnapshotIdle
+	// -cpus and -memory-mib), TemplateShapes the further shapes templates
+	// registered with their own give its VMs. A current template snapshot
+	// no VM uses is collected once none was built or restored from for
+	// fcSnapshotServedIdle when it is of a served shape, for fcSnapshotIdle
 	// when it is of any other, such as one left by an earlier
 	// configuration. Zero serves no shape in particular, so every snapshot
 	// is kept only fcSnapshotIdle.
 	CPUs, MemoryMiB int
+	TemplateShapes  []Shape
 	// MemoryFloorMiB, when nonzero, refuses a new VM (ErrMemoryPressure)
 	// while the host's available memory (MemAvailable) is below it:
 	// capacity then follows what VMs really use, not their configured RAM.
@@ -359,6 +361,12 @@ func newFirecrackerDriver(cfg FirecrackerConfig, host fcHost) (*FirecrackerDrive
 	if cfg.Snapshots && (cfg.CPUs != 0 || cfg.MemoryMiB != 0) && !fcValidShape(cfg.CPUs, cfg.MemoryMiB) {
 		return nil, errors.New("Firecracker VM shape out of range")
 	}
+	for _, shape := range cfg.TemplateShapes {
+		if !fcValidShape(shape.CPUs, shape.MemoryMiB) {
+			return nil, fmt.Errorf("Firecracker template VM shape %d vCPUs, %d MiB out of range (1-%d vCPUs, %d-%d MiB)",
+				shape.CPUs, shape.MemoryMiB, fcMaxCPUs, fcMinMemoryMiB, fcMaxMemoryMiB)
+		}
+	}
 	if cfg.BootTimeout <= 0 {
 		return nil, errors.New("Firecracker boot timeout must be positive")
 	}
@@ -393,6 +401,7 @@ func newFirecrackerDriver(cfg FirecrackerConfig, host fcHost) (*FirecrackerDrive
 	}
 	cfg.Images = slices.Clone(cfg.Images)
 	cfg.Slots = slices.Clone(cfg.Slots)
+	cfg.TemplateShapes = slices.Clone(cfg.TemplateShapes)
 	cfg.DenyCIDRs = slices.Clone(cfg.DenyCIDRs)
 	d := &FirecrackerDriver{cfg: cfg, images: images, deny4: prefixStrings(deny4), deny6: prefixStrings(deny6), host: host,
 		names: fcInstanceNames(cfg.Instance), firewallEvery: time.Second, lost: make(chan error, 1)}

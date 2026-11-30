@@ -143,6 +143,9 @@ func Open(ctx context.Context, path string, driver vm.Driver, cfg Config) (*Serv
 	if cfg.Egress != nil && driver == nil {
 		return nil, errors.New("egress policies need a local driver: they are never enforced by an enrolled worker")
 	}
+	if err := ValidateTemplateShapes(cfg.TemplateID, cfg.Templates); err != nil {
+		return nil, err
+	}
 	extra := maps.Clone(cfg.Templates)
 	primaryID, primaryImage, localArch := "", "", ""
 	var members []*member
@@ -748,7 +751,7 @@ func (s *Service) create(w http.ResponseWriter, r *http.Request) {
 	row := store.Row{ID: "sandboxd-" + idBytes, TokenHash: hash[:], Metadata: string(metadata), JobID: owner.job,
 		TemplateID: template.ID, Profile: string(ProfileStrict), Attempt: owner.attempt, Generation: owner.generation,
 		Fence: request.Metadata["daemon_fencing_token"], Started: started, Ends: started.Add(ttl)}
-	if err := s.launch(r.Context(), &row, placement{}); err != nil {
+	if err := s.launch(r.Context(), &row, placement{cpus: template.CPUs, memoryMiB: template.MemoryMiB}); err != nil {
 		var refusal *refusal
 		if errors.As(err, &refusal) {
 			apiError(w, refusal.status, refusal.message)

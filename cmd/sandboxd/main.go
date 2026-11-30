@@ -72,9 +72,10 @@ func run(ctx context.Context, args []string) (runErr error) {
 	templateArchs := make(templateArchFlags)
 	flags.Var(templateArchs, "template-arch", "repeatable template served by enrolled workers: <template>=arm64|amd64")
 	var registered control.TemplateFlags
-	flags.Var(&registered, "register-template", "repeatable operator-registered template: id=<id>[,arch=arm64|amd64][,image=<image>][,profile=gitmoot-strict|e2b][,alias=<name>]...[,envd-version=X.Y.Z][,hardened=true]; "+
+	flags.Var(&registered, "register-template", "repeatable operator-registered template: id=<id>[,arch=arm64|amd64][,image=<image>][,profile=gitmoot-strict|e2b][,alias=<name>]...[,envd-version=X.Y.Z][,hardened=true][,cpus=<n>][,memory-mib=<n>]; "+
 		"with an image this host also serves it (a -worker-key-file worker declares only id and image); "+
-		"hardened=true (e2b only) gives a read-only, nosuid system disk and runs only on this gateway's local firecracker worker")
+		"hardened=true (e2b only) gives a read-only, nosuid system disk and runs only on this gateway's local firecracker worker; "+
+		"cpus and memory-mib (with an image) replace -cpus and -memory-mib for the template's VMs, which then run only on this gateway's local worker")
 	tokenSecretFile := flags.String("token-secret-file", "", "0600 file of at least 32 bytes deriving e2b-profile envd tokens; required with any e2b template")
 	workerKeyFile := flags.String("worker-key-file", "", "serve only the enrolled-worker API on -listen, authenticated by this 0600 per-worker key file, instead of the control and guest APIs")
 	showVersion := flags.Bool("version", false, "print the release version and exit")
@@ -104,6 +105,15 @@ func run(ctx context.Context, args []string) (runErr error) {
 	}
 	if workerMode && (!local || len(enrolls) != 0 || len(templateArchs) != 0 || *tokenSecretFile != "") {
 		return fmt.Errorf("a -worker-key-file worker serves its own apple or firecracker driver and takes no -enroll, -template-arch or -token-secret-file")
+	}
+	// Before any driver starts: a refused restart must not touch guests.
+	if err := control.ValidateTemplateShapes(*template, registered.Templates); err != nil {
+		return err
+	}
+	for id, registeredTemplate := range registered.Templates {
+		if workerMode && (registeredTemplate.CPUs != 0 || registeredTemplate.MemoryMiB != 0) {
+			return fmt.Errorf("template %q: a -worker-key-file worker serves one VM shape (-cpus, -memory-mib); register cpus and memory-mib on the gateway's local worker", id)
+		}
 	}
 	if *portStreams < 1 || *readyTimeout <= 0 || *pauseRetention <= 0 {
 		return fmt.Errorf("port-max-streams must be at least 1, and template-ready-timeout and pause-retention positive")
@@ -237,7 +247,7 @@ func run(ctx context.Context, args []string) (runErr error) {
 	case "firecracker":
 		// Guests that survived a daemon kill keep running; the control
 		// plane's reconciliation keeps those its ledger still owns.
-		firecracker, shutdown, err := startFirecracker(ctx, fc, images, slotNames, *cpus, *memory)
+		firecracker, shutdown, err := startFirecracker(ctx, fc, images, slotNames, *cpus, *memory, control.TemplateShapes(*cpus, *memory, registered.Templates))
 		if err != nil {
 			return err
 		}

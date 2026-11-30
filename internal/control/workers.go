@@ -1,6 +1,7 @@
 package control
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -412,17 +413,19 @@ func (s *Service) pushExpiry(ctx context.Context, m *member, id string) error {
 
 // placement carries what a sandbox needs from the gateway's own host: a
 // volume lives there, and only the local driver enforces an egress policy,
-// boots a hardened guest or pauses a sandbox at its end time. A row with any
-// goes to the local worker or nowhere.
+// boots a hardened guest, pauses a sandbox at its end time or gives a
+// template its own VM shape (cpus, memoryMiB; zero: the worker's). A row with
+// any goes to the local worker or nowhere.
 type placement struct {
-	volume    *vm.VolumeMount
-	egress    *vm.EgressPolicy
-	hardened  bool
-	autoPause bool
+	volume          *vm.VolumeMount
+	egress          *vm.EgressPolicy
+	hardened        bool
+	autoPause       bool
+	cpus, memoryMiB int
 }
 
 func (p placement) localOnly() bool {
-	return p.volume != nil || p.egress != nil || p.hardened || p.autoPause
+	return p.volume != nil || p.egress != nil || p.hardened || p.autoPause || p.cpus != 0 || p.memoryMiB != 0
 }
 
 // localOnlyWhat names the reason in refusals.
@@ -434,6 +437,8 @@ func (p placement) localOnlyWhat() string {
 		return "a sandbox with a volume"
 	case p.autoPause:
 		return "an auto-pausing sandbox"
+	case p.cpus != 0 || p.memoryMiB != 0:
+		return "a template with its own VM shape"
 	}
 	return "a sandbox with an egress policy"
 }
@@ -503,7 +508,7 @@ func (s *Service) admit(ctx context.Context, row *store.Row, place placement) (*
 			break
 		}
 		row.WorkerID, row.Image, row.Lease = c.m.id, c.m.serves[row.TemplateID], c.m.lease
-		row.CPUs, row.MemoryMiB = c.m.decl.CPUs, c.m.decl.MemoryMiB
+		row.CPUs, row.MemoryMiB = cmp.Or(place.cpus, c.m.decl.CPUs), cmp.Or(place.memoryMiB, c.m.decl.MemoryMiB)
 		var shared []string
 		if c.m.local {
 			shared = sharing
@@ -524,11 +529,15 @@ func (s *Service) admit(ctx context.Context, row *store.Row, place placement) (*
 	return nil, vm.Spec{}, &refusal{http.StatusConflict, "sandbox capacity exhausted: every compatible worker is full"}
 }
 
+// templateCapacity counts, for a template with its own VM shape, only the
+// gateway's local worker, the one worker that runs it, and reports that shape.
 type templateCapacity struct {
 	TemplateID string `json:"templateID"`
 	Arch       string `json:"arch"`
 	TotalSlots int    `json:"totalSlots"`
 	FreeSlots  int    `json:"freeSlots"`
+	CPUs       int    `json:"cpus,omitempty"`
+	MemoryMiB  int    `json:"memoryMiB,omitempty"`
 }
 
 type workerCapacity struct {
@@ -639,8 +648,12 @@ func (s *Service) capacity(w http.ResponseWriter, r *http.Request) {
 	}
 	for template, registered := range s.templates.byID {
 		entry := templateCapacity{TemplateID: template, Arch: registered.Arch}
+		if registered.shaped() {
+			shape := registered.shape(s.cfg.CPUs, s.cfg.MemoryMiB)
+			entry.CPUs, entry.MemoryMiB = shape.CPUs, shape.MemoryMiB
+		}
 		for _, m := range s.workers {
-			if _, ok := m.serves[template]; ok && m.online {
+			if _, ok := m.serves[template]; ok && m.online && (m.local || !registered.shaped()) {
 				entry.TotalSlots += m.decl.MaxVMs
 				entry.FreeSlots += max(0, m.decl.MaxVMs-used[m.id])
 			}

@@ -10,6 +10,11 @@ import (
 	"github.com/gitmoot/sandboxd/internal/guestagent"
 )
 
+// Shape is a VM's vCPU count and memory size.
+type Shape struct {
+	CPUs, MemoryMiB int
+}
+
 // Spec describes one disposable Linux VM. ID is an opaque, service-owned name;
 // the driver must never interpret an arbitrary client-provided path as an ID.
 // Network is the guest's exclusive slot network, assigned by the ledger; the
