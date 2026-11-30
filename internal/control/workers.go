@@ -1,7 +1,6 @@
 package control
 
 import (
-	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -414,18 +413,18 @@ func (s *Service) pushExpiry(ctx context.Context, m *member, id string) error {
 // placement carries what a sandbox needs from the gateway's own host: a
 // volume lives there, and only the local driver enforces an egress policy,
 // boots a hardened guest, pauses a sandbox at its end time or gives a
-// template its own VM shape (cpus, memoryMiB; zero: the worker's). A row with
+// template its own VM shape (admit sets shaped from the template). A row with
 // any goes to the local worker or nowhere.
 type placement struct {
-	volume          *vm.VolumeMount
-	egress          *vm.EgressPolicy
-	hardened        bool
-	autoPause       bool
-	cpus, memoryMiB int
+	volume    *vm.VolumeMount
+	egress    *vm.EgressPolicy
+	hardened  bool
+	autoPause bool
+	shaped    bool
 }
 
 func (p placement) localOnly() bool {
-	return p.volume != nil || p.egress != nil || p.hardened || p.autoPause || p.cpus != 0 || p.memoryMiB != 0
+	return p.volume != nil || p.egress != nil || p.hardened || p.autoPause || p.shaped
 }
 
 // localOnlyWhat names the reason in refusals.
@@ -437,10 +436,23 @@ func (p placement) localOnlyWhat() string {
 		return "a sandbox with a volume"
 	case p.autoPause:
 		return "an auto-pausing sandbox"
-	case p.cpus != 0 || p.memoryMiB != 0:
+	case p.shaped:
 		return "a template with its own VM shape"
 	}
 	return "a sandbox with an egress policy"
+}
+
+// shapedRemote is the capacity report's refusal for a template with its own
+// VM shape that an enrolled worker declares.
+const shapedRemote = "templates with their own VM shape run only on the gateway's local worker"
+
+// admits reports whether m takes new sandboxes of template: m declared it,
+// and a template with its own VM shape runs only on the local worker.
+// Admission and both capacity views use it; m.serves alone (the declared
+// image) still judges the rows a worker already runs.
+func (s *Service) admits(m *member, template string) bool {
+	_, serves := m.serves[template]
+	return serves && (m.local || !s.templates.byID[template].shaped())
 }
 
 // admit schedules row onto the online worker serving its template with the
@@ -448,6 +460,8 @@ func (p placement) localOnlyWhat() string {
 // lease. A local-only placement goes to the local worker or nowhere.
 // Callers hold s.mu.
 func (s *Service) admit(ctx context.Context, row *store.Row, place placement) (*member, vm.Spec, error) {
+	registered := s.templates.byID[row.TemplateID]
+	place.shaped = registered.shaped()
 	rows, err := s.ledger.Active(ctx)
 	if err != nil {
 		return nil, vm.Spec{}, err
@@ -480,7 +494,7 @@ func (s *Service) admit(ctx context.Context, row *store.Row, place placement) (*
 		if place.localOnly() && m != s.localMember {
 			continue
 		}
-		_, serves := m.serves[row.TemplateID]
+		serves := s.admits(m, row.TemplateID)
 		known = known || serves || m.decl.ID == ""
 		if serves {
 			if m.online && m.lease != 0 {
@@ -508,7 +522,8 @@ func (s *Service) admit(ctx context.Context, row *store.Row, place placement) (*
 			break
 		}
 		row.WorkerID, row.Image, row.Lease = c.m.id, c.m.serves[row.TemplateID], c.m.lease
-		row.CPUs, row.MemoryMiB = cmp.Or(place.cpus, c.m.decl.CPUs), cmp.Or(place.memoryMiB, c.m.decl.MemoryMiB)
+		shape := registered.shape(c.m.decl.CPUs, c.m.decl.MemoryMiB)
+		row.CPUs, row.MemoryMiB = shape.CPUs, shape.MemoryMiB
 		var shared []string
 		if c.m.local {
 			shared = sharing
@@ -625,7 +640,11 @@ func (s *Service) capacity(w http.ResponseWriter, r *http.Request) {
 			entry.HostMemory = local
 		}
 		for template := range m.serves {
-			entry.Templates = append(entry.Templates, template)
+			if s.admits(m, template) {
+				entry.Templates = append(entry.Templates, template)
+			} else {
+				entry.RefusedTemplates[template] = shapedRemote
+			}
 		}
 		sort.Strings(entry.Templates)
 		for template, reason := range m.refused {
@@ -653,7 +672,7 @@ func (s *Service) capacity(w http.ResponseWriter, r *http.Request) {
 			entry.CPUs, entry.MemoryMiB = shape.CPUs, shape.MemoryMiB
 		}
 		for _, m := range s.workers {
-			if _, ok := m.serves[template]; ok && m.online && (m.local || !registered.shaped()) {
+			if m.online && s.admits(m, template) {
 				entry.TotalSlots += m.decl.MaxVMs
 				entry.FreeSlots += max(0, m.decl.MaxVMs-used[m.id])
 			}
