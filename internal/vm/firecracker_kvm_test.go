@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/netip"
@@ -17,6 +18,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 // The KVM tests boot real microVMs. They need root, /dev/kvm and the
@@ -436,4 +439,50 @@ func waitForMonitor(t *testing.T) int {
 	}
 	t.Fatal("nft monitor did not start")
 	return 0
+}
+
+// TestFirecrackerKVMDiskWritesAtFullRAM writes more than the guest's RAM to
+// its home disk while the host writes back slowly (io.max on the VM's
+// cgroup stands in for a busy disk). The guest's page cache fills its RAM,
+// and its writes pile up as dirty page cache in the VM's host cgroup: the
+// VM must be slowed down, not killed (#95).
+func TestFirecrackerKVMDiskWritesAtFullRAM(t *testing.T) {
+	d, image, ctx := newKVMFirecracker(t, "SANDBOXD_FC_IMAGE", "review-amd64-*.ext4", 0)
+	id := "sandboxd-00000000000000000000000000000095"
+	if _, err := d.Create(ctx, Spec{ID: id, Image: image, Network: FirecrackerSlotNames(2)[0], CPUs: 1, MemoryMiB: 256}); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = d.Destroy(context.Background(), id) })
+	parent := filepath.Join(fcCgroupRoot, d.names.cgroupParent)
+	if err := os.WriteFile(filepath.Join(parent, "cgroup.subtree_control"), []byte("+io"), 0); err != nil {
+		t.Fatal(err)
+	}
+	var st unix.Stat_t
+	if err := unix.Stat(d.chroot(id), &st); err != nil {
+		t.Fatal(err)
+	}
+	// io.max takes a whole disk, not a partition.
+	dev := fmt.Sprintf("%d:%d", unix.Major(st.Dev), unix.Minor(st.Dev))
+	sysdev, err := filepath.EvalSymlinks(filepath.Join("/sys/dev/block", dev))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(sysdev, "partition")); err == nil {
+		whole, err := os.ReadFile(filepath.Join(filepath.Dir(sysdev), "dev"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		dev = strings.TrimSpace(string(whole))
+	}
+	if err := os.WriteFile(filepath.Join(parent, id, "io.max"), []byte(dev+" wbps=16777216"), 0); err != nil {
+		t.Fatal(err)
+	}
+	code, out, errOut := kvmRun(ctx, t, d, id, "/bin/sh", "-c", "dd if=/dev/zero of=/home/user/f bs=1M count=400 status=none && sync && echo done")
+	events, _ := os.ReadFile(filepath.Join(parent, id, "memory.events"))
+	if code != 0 || out != "done\n" {
+		t.Fatalf("write: code=%d out=%q stderr=%q memory.events:\n%s", code, out, errOut, events)
+	}
+	if strings.Contains(string(events), "oom_kill 1") {
+		t.Fatalf("memory.events:\n%s", events)
+	}
 }

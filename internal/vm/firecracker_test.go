@@ -802,7 +802,7 @@ func TestFirecrackerCreateRunCopyDestroy(t *testing.T) {
 			t.Errorf("%s = %q, want %q", flag, got, want)
 		}
 	}
-	for _, want := range []string{"memory.max=2281701376", "cpu.max=200000 100000", "memory.swap.max=0", "pids.max=64"} {
+	for _, want := range []string{"memory.high=2281701376", "memory.max=2550136832", "cpu.max=200000 100000", "memory.swap.max=0", "pids.max=64"} {
 		if !slices.Contains(args, want) {
 			t.Errorf("jailer args lack %q: %v", want, args)
 		}

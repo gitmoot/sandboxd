@@ -863,7 +863,7 @@ func (d *FirecrackerDriver) runBuild(ctx context.Context, spec Spec, key fcSnaps
 		if err != nil {
 			return err
 		}
-		if need := uint64(d.cfg.MemoryFloorMiB+spec.MemoryMiB+fcVMMOverhead) << 20; memory.AvailableBytes < need {
+		if need := uint64(d.cfg.MemoryFloorMiB+spec.MemoryMiB+fcVMMOverhead+fcWritebackMiB) << 20; memory.AvailableBytes < need {
 			return fmt.Errorf("%w: %d MiB available, the floor plus the build VM need %d MiB", ErrMemoryPressure, memory.AvailableBytes>>20, need>>20)
 		}
 	}
