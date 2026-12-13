@@ -979,6 +979,14 @@ func (d *FirecrackerDriver) vmConfig(spec Spec) ([]byte, error) {
 	return json.MarshalIndent(config, "", "  ")
 }
 
+// fcCgroupMemory is a VM cgroup's memory.high and memory.max in bytes for a
+// guest of memoryMiB: the VMM's overhead above guest RAM, then room for the
+// guest's disk writes still in flight. Admission reserves the max.
+func fcCgroupMemory(memoryMiB int) (high, maxBytes int64) {
+	high = int64(memoryMiB+fcVMMOverhead) << 20
+	return high, high + int64(fcWritebackMiB)<<20
+}
+
 // fcBootArgs are a cold-booted VMM's own arguments: the VM booted from its
 // configuration file, and the API socket Pause snapshots it through.
 var fcBootArgs = []string{"--api-sock", fcAPIPath, "--config-file", fcConfigPath}
@@ -989,6 +997,7 @@ var fcBootArgs = []string{"--api-sock", fcAPIPath, "--config-file", fcConfigPath
 // template build, and every sandbox, which can be paused).
 func (d *FirecrackerDriver) jailerArgs(meta fcMeta, vmm ...string) []string {
 	fsizeMiB := max(d.cfg.HomeDiskMiB, meta.VolumeMiB, meta.MemoryMiB)
+	high, maxBytes := fcCgroupMemory(meta.MemoryMiB)
 	args := []string{
 		"--id", meta.ID,
 		"--exec-file", d.cfg.Firecracker,
@@ -1004,8 +1013,8 @@ func (d *FirecrackerDriver) jailerArgs(meta fcMeta, vmm ...string) []string {
 		// whenever the disk lags (#95). memory.high makes the kernel
 		// throttle the VMM and write back instead; memory.max stays above it
 		// for the pages already in flight.
-		"--cgroup", "memory.high=" + strconv.FormatInt(int64(meta.MemoryMiB+fcVMMOverhead)<<20, 10),
-		"--cgroup", "memory.max=" + strconv.FormatInt(int64(meta.MemoryMiB+fcVMMOverhead+fcWritebackMiB)<<20, 10),
+		"--cgroup", "memory.high=" + strconv.FormatInt(high, 10),
+		"--cgroup", "memory.max=" + strconv.FormatInt(maxBytes, 10),
 		"--cgroup", "memory.swap.max=0",
 		"--cgroup", "cpu.max=" + strconv.Itoa(meta.CPUs*100000) + " 100000",
 		"--cgroup", "pids.max=" + strconv.Itoa(fcVMMPids),
