@@ -46,7 +46,8 @@ const (
 	// fcMaxSlots leaves the last UID pair of each stride to the one
 	// template snapshot build VM (fcBuildSlot).
 	fcMaxSlots     = fcUIDStride - 1
-	fcVMMOverhead  = 128 // MiB of cgroup memory above guest RAM for the VMM
+	fcVMMOverhead  = 128 // MiB above guest RAM for the VMM; past it, memory.high throttles
+	fcWritebackMiB = 256 // MiB above that for dirty page cache waiting on writeback
 	fcVMMPids      = 64
 	fcNetMemoryMax = 256 << 20
 	fcNetPids      = 16
@@ -997,7 +998,14 @@ func (d *FirecrackerDriver) jailerArgs(meta fcMeta, vmm ...string) []string {
 		"--new-pid-ns",
 		"--cgroup-version", "2",
 		"--parent-cgroup", d.names.cgroupParent,
-		"--cgroup", "memory.max=" + strconv.FormatInt(int64(meta.MemoryMiB+fcVMMOverhead)<<20, 10),
+		// The guest's disk writes are page cache on the host, charged here,
+		// and dirty pages can't be reclaimed until written back. With only
+		// memory.max, a guest that writes while its RAM is full is killed
+		// whenever the disk lags (#95). memory.high makes the kernel
+		// throttle the VMM and write back instead; memory.max stays above it
+		// for the pages already in flight.
+		"--cgroup", "memory.high=" + strconv.FormatInt(int64(meta.MemoryMiB+fcVMMOverhead)<<20, 10),
+		"--cgroup", "memory.max=" + strconv.FormatInt(int64(meta.MemoryMiB+fcVMMOverhead+fcWritebackMiB)<<20, 10),
 		"--cgroup", "memory.swap.max=0",
 		"--cgroup", "cpu.max=" + strconv.Itoa(meta.CPUs*100000) + " 100000",
 		"--cgroup", "pids.max=" + strconv.Itoa(fcVMMPids),
