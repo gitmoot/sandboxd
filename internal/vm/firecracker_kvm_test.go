@@ -453,36 +453,59 @@ func TestFirecrackerKVMDiskWritesAtFullRAM(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = d.Destroy(context.Background(), id) })
+	dev := kvmWholeDisk(t, d.chroot(id))
 	parent := filepath.Join(fcCgroupRoot, d.names.cgroupParent)
-	if err := os.WriteFile(filepath.Join(parent, "cgroup.subtree_control"), []byte("+io"), 0); err != nil {
+	control := filepath.Join(parent, "cgroup.subtree_control")
+	if err := os.WriteFile(control, []byte("+io"), 0); err != nil {
 		t.Fatal(err)
 	}
-	var st unix.Stat_t
-	if err := unix.Stat(d.chroot(id), &st); err != nil {
-		t.Fatal(err)
-	}
-	// io.max takes a whole disk, not a partition.
-	dev := fmt.Sprintf("%d:%d", unix.Major(st.Dev), unix.Minor(st.Dev))
-	sysdev, err := filepath.EvalSymlinks(filepath.Join("/sys/dev/block", dev))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := os.Stat(filepath.Join(sysdev, "partition")); err == nil {
-		whole, err := os.ReadFile(filepath.Join(filepath.Dir(sysdev), "dev"))
-		if err != nil {
-			t.Fatal(err)
+	// Without SANDBOXD_FC_INSTANCE the parent is the default instance's.
+	t.Cleanup(func() {
+		if err := os.WriteFile(control, []byte("-io"), 0); err != nil && !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("disable io on %s: %v", parent, err)
 		}
-		dev = strings.TrimSpace(string(whole))
-	}
-	if err := os.WriteFile(filepath.Join(parent, id, "io.max"), []byte(dev+" wbps=16777216"), 0); err != nil {
+	})
+	vmCgroup := filepath.Join(parent, id)
+	if err := os.WriteFile(filepath.Join(vmCgroup, "io.max"), []byte(dev+" wbps=16777216"), 0); err != nil {
 		t.Fatal(err)
 	}
 	code, out, errOut := kvmRun(ctx, t, d, id, "/bin/sh", "-c", "dd if=/dev/zero of=/home/user/f bs=1M count=400 status=none && sync && echo done")
-	events, _ := os.ReadFile(filepath.Join(parent, id, "memory.events"))
-	if code != 0 || out != "done\n" {
-		t.Fatalf("write: code=%d out=%q stderr=%q memory.events:\n%s", code, out, errOut, events)
+	events := filepath.Join(vmCgroup, "memory.events")
+	high, errHigh := readStatKey(events, "high")
+	kills, errKills := readStatKey(events, "oom_kill")
+	if errHigh != nil || errKills != nil {
+		t.Fatalf("memory.events: %v %v (write: code=%d out=%q stderr=%q)", errHigh, errKills, code, out, errOut)
 	}
-	if strings.Contains(string(events), "oom_kill 1") {
-		t.Fatalf("memory.events:\n%s", events)
+	if code != 0 || out != "done\n" || kills != 0 {
+		t.Fatalf("write: code=%d out=%q stderr=%q oom_kill=%d", code, out, errOut, kills)
 	}
+	// The throttle must have run: a write that never reached memory.high
+	// proves nothing about what happens at it.
+	if high == 0 {
+		t.Fatal("the VM never reached memory.high: no memory pressure, nothing tested")
+	}
+}
+
+// kvmWholeDisk is the "major:minor" of the whole disk holding path, which
+// io.max needs (it refuses partitions). It skips the test when path is not
+// on a block device (btrfs, overlay, tmpfs).
+func kvmWholeDisk(t *testing.T, path string) string {
+	t.Helper()
+	var st unix.Stat_t
+	if err := unix.Stat(path, &st); err != nil {
+		t.Fatal(err)
+	}
+	dev := fmt.Sprintf("%d:%d", unix.Major(st.Dev), unix.Minor(st.Dev))
+	sysdev, err := filepath.EvalSymlinks(filepath.Join("/sys/dev/block", dev))
+	if err != nil {
+		t.Skipf("%s is not on a block device (%s): %v", path, dev, err)
+	}
+	if _, err := os.Stat(filepath.Join(sysdev, "partition")); err != nil {
+		return dev
+	}
+	whole, err := os.ReadFile(filepath.Join(filepath.Dir(sysdev), "dev"))
+	if err != nil {
+		t.Skipf("no whole disk for partition %s: %v", dev, err)
+	}
+	return strings.TrimSpace(string(whole))
 }
