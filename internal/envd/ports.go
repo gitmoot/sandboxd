@@ -83,30 +83,42 @@ type portTarget struct {
 // (E2b-Traffic-Access-Token) or its envd access token (X-Access-Token) is
 // required on every request, and only the ports its template exposes are
 // reachable. Refusals use E2B's bodies: 502 for an unknown or stopped
-// sandbox or a closed port, 403 for a missing or invalid token.
+// sandbox or a closed port, 403 for a missing or invalid token. A paused
+// sandbox's own token gets 409 paused, or resumes it for an exposed port
+// when it was created with autoResume.
 func (p *Proxy) servePort(w http.ResponseWriter, r *http.Request, id string, port int) {
 	if !p.Sandboxes.IsE2B(id) {
 		writeGuestError(w, guestError{SandboxID: id, Message: "The sandbox was not found", Code: http.StatusBadGateway})
 		return
 	}
-	header, authorized := strings.ToLower(trafficTokenHeader), false
+	header, authorized, traffic, token := strings.ToLower(trafficTokenHeader), false, true, r.Header.Get(trafficTokenHeader)
 	switch {
-	case r.Header.Get(trafficTokenHeader) != "":
-		authorized = p.Sandboxes.AuthorizeTraffic(id, r.Header.Get(trafficTokenHeader))
+	case token != "":
+		authorized = p.Sandboxes.AuthorizeTraffic(id, token)
 	case r.Header.Get("X-Access-Token") != "":
-		header = "x-access-token"
-		authorized = p.Sandboxes.AuthorizeEnvd(id, r.Header.Get("X-Access-Token"))
+		header, traffic, token = "x-access-token", false, r.Header.Get("X-Access-Token")
+		authorized = p.Sandboxes.AuthorizeEnvd(id, token)
 	default:
 		writeGuestError(w, guestError{SandboxID: id, Code: http.StatusForbidden,
 			Message: fmt.Sprintf("Sandbox is secured with traffic access token. Token header '%s' is missing", header)})
 		return
 	}
+	exposed := p.Sandboxes.Exposes(id, port)
 	if !authorized {
-		writeGuestError(w, guestError{SandboxID: id, Code: http.StatusForbidden,
-			Message: fmt.Sprintf("Sandbox is secured with traffic access token. Provided token in header '%s' is invalid", header)})
-		return
+		resumed, refusal := p.paused(r, id, token, traffic, exposed)
+		switch {
+		case resumed:
+		case refusal != nil && exposed:
+			refusal.header(w)
+			writeGuestError(w, guestError{SandboxID: id, Port: port, Code: refusal.Status, Message: refusal.Message})
+			return
+		case refusal == nil:
+			writeGuestError(w, guestError{SandboxID: id, Code: http.StatusForbidden,
+				Message: fmt.Sprintf("Sandbox is secured with traffic access token. Provided token in header '%s' is invalid", header)})
+			return
+		}
 	}
-	if !p.Sandboxes.Exposes(id, port) {
+	if !exposed {
 		writeGuestError(w, guestError{SandboxID: id, Port: port, Code: http.StatusForbidden,
 			Message: "The sandbox's template does not expose this port"})
 		return

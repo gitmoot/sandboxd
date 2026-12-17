@@ -114,16 +114,20 @@ func absent(raw json.RawMessage) bool {
 // unsupported names the first requested option sandboxd cannot honour yet.
 // volumeMounts are honoured only with volumes configured; internet access
 // and network egress only with egress policies (egress.go validates them);
-// autoPause only with a pausing local driver, and only keeping memory.
+// autoPause only with a pausing local driver, and only keeping memory;
+// autoResume ({"enabled": bool}) only with a pausing local driver.
 func (request createV2Request) unsupported(volumes, egress, pauser bool) string {
 	autoPause := request.AutoPause != nil && *request.AutoPause
+	autoResume, resumeValid := request.autoResume()
 	switch {
 	case autoPause && !pauser:
 		return "autoPause (pause and resume) is not supported"
 	case autoPause && string(request.AutoPauseMemory) == "false":
 		return refusePauseFilesystem
-	case !absent(request.AutoResume) && string(request.AutoResume) != `{"enabled":false}`:
+	case !resumeValid:
 		return "autoResume is not supported"
+	case autoResume && !pauser:
+		return "autoResume (pause and resume) is not supported"
 	case request.Secure != nil && !*request.Secure:
 		return "every sandbox requires its envd access token; secure=false is not supported"
 	case !egress && (!absent(request.AllowInternetAccess) || !absent(request.Network) && !privateTraffic(request.Network)):
@@ -138,6 +142,24 @@ func (request createV2Request) unsupported(volumes, egress, pauser bool) string 
 		return "volume mounts are not supported"
 	}
 	return ""
+}
+
+// autoResume reports whether the request enables E2B's autoResume, and
+// whether its shape is one sandboxd honours: absent, null, or exactly
+// {"enabled": bool}.
+func (request createV2Request) autoResume() (enabled, valid bool) {
+	if absent(request.AutoResume) {
+		return false, true
+	}
+	decoder := json.NewDecoder(bytes.NewReader(request.AutoResume))
+	decoder.DisallowUnknownFields()
+	var options struct {
+		Enabled *bool `json:"enabled"`
+	}
+	if decoder.Decode(&options) != nil || decoder.More() || options.Enabled == nil {
+		return false, false
+	}
+	return *options.Enabled, true
 }
 
 // privateTraffic reports whether network asks for exactly what sandboxd
@@ -218,10 +240,11 @@ func (s *Service) createV2(w http.ResponseWriter, r *http.Request) {
 	hash := sha256.Sum256([]byte(s.envdToken(id)))
 	started := time.Now().UTC()
 	autoPause := request.AutoPause != nil && *request.AutoPause
+	autoResume, _ := request.autoResume()
 	row := store.Row{ID: id, TokenHash: hash[:], Metadata: string(encoded), JobID: fence.job,
 		TemplateID: template.ID, Profile: string(ProfileE2B), Attempt: fence.attempt, Generation: fence.generation,
-		Fence: metadata["daemon_fencing_token"], AutoPause: autoPause, Started: started, Ends: started.Add(ttl)}
-	if err := s.launch(r.Context(), &row, placement{volume: mount, egress: egress, hardened: template.Hardened, autoPause: autoPause}); err != nil {
+		Fence: metadata["daemon_fencing_token"], AutoPause: autoPause, AutoResume: autoResume, Started: started, Ends: started.Add(ttl)}
+	if err := s.launch(r.Context(), &row, placement{volume: mount, egress: egress, hardened: template.Hardened, autoPause: autoPause, autoResume: autoResume}); err != nil {
 		s.writeRefusal(w, ProfileE2B, launchRefusal(err))
 		return
 	}

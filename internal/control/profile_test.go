@@ -597,7 +597,7 @@ func TestE2BRowsWithoutOwnerMetadataAreUnfenced(t *testing.T) {
 	for i, id := range []string{"sandboxd-" + strings.Repeat("a", 32), "sandboxd-" + strings.Repeat("b", 32)} {
 		row := store.Row{ID: id, TokenHash: make([]byte, 32), Metadata: "{}", TemplateID: "sandboxd-base", Image: "img",
 			WorkerID: "w", Profile: string(ProfileE2B), Started: now, Ends: now.Add(time.Hour)}
-		if _, err := ledger.Reserve(context.Background(), row, 2, []string{"slot-1", "slot-2"}); err != nil {
+		if _, err := ledger.Reserve(context.Background(), row, 2, false, []string{"slot-1", "slot-2"}); err != nil {
 			t.Fatalf("row %d: two unfenced rows must not supersede each other: %v", i, err)
 		}
 		if current, err := ledger.Current(context.Background(), row); err != nil || !current {

@@ -26,6 +26,12 @@ func TestDriverSelectionAndFirecrackerCap(t *testing.T) {
 		// gets as far as reading the API key.
 		{[]string{"-driver", "firecracker", "-image", "/x.ext4"}, "read API key"},
 		{[]string{"-driver", "firecracker", "-image", "/x.ext4", "-max-vms", "4"}, "read API key"},
+		// -max-paused adds slots to a Firecracker gateway: 64 in all.
+		{[]string{"-driver", "firecracker", "-image", "/x.ext4", "-max-vms", "60", "-max-paused", "4"}, "read API key"},
+		{[]string{"-driver", "firecracker", "-image", "/x.ext4", "-max-vms", "60", "-max-paused", "5"}, "max-vms plus max-paused must be at most 64"},
+		{[]string{"-driver", "firecracker", "-image", "/x.ext4", "-max-paused", "-1"}, "max-paused applies only"},
+		{[]string{"-driver", "firecracker", "-image", "/x.ext4", "-worker-key-file", "/nonexistent/wk", "-max-paused", "1"}, "max-paused applies only"},
+		{[]string{"-image", "linux-arm64", "-pin-image", "x", "-pf-socket", "/run/pf.sock", "-slot", slot, "-max-paused", "1"}, "max-paused applies only"},
 		{[]string{"-driver", "firecracker", "-image", "/x.ext4", "-fc-deny-cidr", "203.0.113.7/24"}, "is not a network prefix"},
 		{[]string{"-driver", "firecracker", "-image", "/x.ext4", "-fc-deny-cidr", "metadata"}, "invalid value"},
 		{[]string{"-driver", "firecracker", "-image", "/x.ext4", "-fc-deny-cidr", "203.0.113.0/24", "-fc-deny-cidr", "2001:db8::/32"}, "read API key"},

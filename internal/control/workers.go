@@ -119,6 +119,11 @@ const (
 	refusalWorkerUnavailable = "worker-unavailable"
 	refusalLaunchFailed      = "launch-failed"
 	refusalServiceClosing    = "service-closing"
+	// refusalPaused answers a paused sandbox's own credentials on its envd,
+	// guest ports and tunnels.
+	refusalPaused = "paused"
+	// refusalPausedCapacity refuses a pause beyond the gateway's -max-paused.
+	refusalPausedCapacity = "paused-capacity"
 )
 
 // drainRetryAfter is the Retry-After, in seconds, of a create refused while
@@ -367,6 +372,19 @@ func (s *Service) reconcile(ctx context.Context, m *member) error {
 		// A paused sandbox is kept until its retention (its end time) lapses.
 		paused := owned && row.State == "paused" && instance.Paused && now.Before(row.Ends)
 		autoPause := running && !now.Before(row.Ends) && row.AutoPause && m.local && s.pauser != nil
+		if autoPause && s.cfg.MaxPaused > 0 && !s.closing {
+			// With -max-paused full the sandbox ends like one without
+			// autoPause: reconciliation destroys it below.
+			_, held, err := s.localPlaces(ctx)
+			if err != nil {
+				s.mu.Unlock()
+				return s.offline(m, err)
+			}
+			if held >= s.cfg.MaxPaused {
+				log.Printf("sandbox %s: not auto-paused: %d paused sandboxes reach -max-paused; destroying it at its end time", row.ID, held)
+				autoPause = false
+			}
+		}
 		if running && now.Before(row.Ends) || paused || autoPause {
 			if row.Lease != lease {
 				if err := s.ledger.Adopt(ctx, row.ID, lease); err != nil {
@@ -493,15 +511,16 @@ func (s *Service) pushExpiry(ctx context.Context, m *member, id string) error {
 // template its own VM shape (admit sets shaped from the template). A row with
 // any goes to the local worker or nowhere.
 type placement struct {
-	volume    *vm.VolumeMount
-	egress    *vm.EgressPolicy
-	hardened  bool
-	autoPause bool
-	shaped    bool
+	volume     *vm.VolumeMount
+	egress     *vm.EgressPolicy
+	hardened   bool
+	autoPause  bool
+	autoResume bool
+	shaped     bool
 }
 
 func (p placement) localOnly() bool {
-	return p.volume != nil || p.egress != nil || p.hardened || p.autoPause || p.shaped
+	return p.volume != nil || p.egress != nil || p.hardened || p.autoPause || p.autoResume || p.shaped
 }
 
 // localOnlyWhat names the reason in refusals.
@@ -513,6 +532,8 @@ func (p placement) localOnlyWhat() string {
 		return "a sandbox with a volume"
 	case p.autoPause:
 		return "an auto-pausing sandbox"
+	case p.autoResume:
+		return "an auto-resuming sandbox"
 	case p.shaped:
 		return "a template with its own VM shape"
 	}
@@ -550,15 +571,7 @@ func (s *Service) admit(ctx context.Context, row *store.Row, place placement) (*
 	// A worker that is not enrolled is treated like an offline one: its live
 	// rows hold its own capacity only. An unenrolled identity that ran on this
 	// host also holds the local worker's physical slots.
-	used := make(map[string]int)
-	for _, active := range rows {
-		used[active.WorkerID]++
-	}
-	if s.localMember != nil {
-		for _, id := range sharing {
-			used[s.localMember.id] += used[id]
-		}
-	}
+	used, _ := s.places(rows, sharing)
 	type candidate struct {
 		m    *member
 		free int
@@ -605,7 +618,7 @@ func (s *Service) admit(ctx context.Context, row *store.Row, place placement) (*
 		if c.m.local {
 			shared = sharing
 		}
-		slot, err := s.ledger.Reserve(ctx, *row, c.m.decl.MaxVMs, c.m.decl.Slots, shared...)
+		slot, err := s.ledger.Reserve(ctx, *row, c.m.decl.MaxVMs, s.cfg.MaxPaused > 0, c.m.decl.Slots, shared...)
 		switch {
 		case errors.Is(err, store.ErrCapacity):
 			continue
@@ -619,6 +632,45 @@ func (s *Service) admit(ctx context.Context, row *store.Row, place placement) (*
 			Envd: rowProfile(row.Profile) == ProfileE2B, Hardened: place.hardened, Volume: place.volume, Egress: place.egress}, nil
 	}
 	return nil, vm.Spec{}, &refusal{status: http.StatusConflict, message: "sandbox capacity exhausted: every compatible worker is full", code: refusalCapacity}
+}
+
+// places counts live rows per worker, folding the identities that share the
+// local worker's slots into it. used counts the rows that hold one of a
+// worker's MaxVMs: every row, or with -max-paused every row but a paused
+// one. paused counts rows paused, pausing or resuming; with -max-paused a
+// row being paused or resumed holds a place in both, so either outcome
+// fits. Callers hold s.mu.
+func (s *Service) places(rows []store.Row, sharing []string) (used, paused map[string]int) {
+	used, paused = make(map[string]int), make(map[string]int)
+	for _, row := range rows {
+		if s.cfg.MaxPaused == 0 || row.State != "paused" {
+			used[row.WorkerID]++
+		}
+		if pausedState(row.State) {
+			paused[row.WorkerID]++
+		}
+	}
+	if s.localMember != nil {
+		for _, id := range sharing {
+			used[s.localMember.id] += used[id]
+			paused[s.localMember.id] += paused[id]
+		}
+	}
+	return used, paused
+}
+
+// localPlaces is places for the local worker. Callers hold s.mu.
+func (s *Service) localPlaces(ctx context.Context) (running, paused int, err error) {
+	rows, err := s.ledger.Active(ctx)
+	if err != nil {
+		return 0, 0, err
+	}
+	sharing, err := s.sharing(ctx, rows)
+	if err != nil {
+		return 0, 0, err
+	}
+	used, held := s.places(rows, sharing)
+	return used[s.localMember.id], held[s.localMember.id], nil
 }
 
 // templateCapacity counts, for a template with its own VM shape, only the
@@ -640,11 +692,15 @@ type workerCapacity struct {
 	RefusedTemplates map[string]string `json:"refusedTemplates"`
 	// Enrolled is false for an identity that still owns live sandboxes but is
 	// no longer configured; it is reported offline until forgotten.
-	Enrolled  bool       `json:"enrolled"`
-	Online    bool       `json:"online"`
-	Lease     int64      `json:"lease"`
-	MaxVMs    int        `json:"maxVMs"`
-	UsedSlots int        `json:"usedSlots"`
+	Enrolled  bool  `json:"enrolled"`
+	Online    bool  `json:"online"`
+	Lease     int64 `json:"lease"`
+	MaxVMs    int   `json:"maxVMs"`
+	UsedSlots int   `json:"usedSlots"`
+	// Paused counts sandboxes paused, pausing or resuming; MaxPaused is the
+	// local worker's -max-paused (0: paused sandboxes count in UsedSlots).
+	Paused    int        `json:"paused"`
+	MaxPaused int        `json:"maxPaused"`
 	CPUs      int        `json:"cpus"`
 	MemoryMiB int        `json:"memoryMiB"`
 	LastSeen  *time.Time `json:"lastSeen"`
@@ -667,12 +723,15 @@ type hostMemory struct {
 
 type capacityReport struct {
 	// Draining is set once Drain ran: every create and resume is refused.
-	Draining   bool               `json:"draining"`
-	TotalSlots int                `json:"totalSlots"`
-	UsedSlots  int                `json:"usedSlots"`
-	FreeSlots  int                `json:"freeSlots"`
-	Templates  []templateCapacity `json:"templates"`
-	Workers    []workerCapacity   `json:"workers"`
+	Draining   bool `json:"draining"`
+	TotalSlots int  `json:"totalSlots"`
+	UsedSlots  int  `json:"usedSlots"`
+	FreeSlots  int  `json:"freeSlots"`
+	// Paused and MaxPaused total the online workers' (workerCapacity).
+	Paused    int                `json:"paused"`
+	MaxPaused int                `json:"maxPaused"`
+	Templates []templateCapacity `json:"templates"`
+	Workers   []workerCapacity   `json:"workers"`
 }
 
 // capacity reports the cluster as of the latest reconciliation. Totals count
@@ -701,22 +760,15 @@ func (s *Service) capacity(w http.ResponseWriter, r *http.Request) {
 		unavailable(w)
 		return
 	}
-	used := make(map[string]int)
-	for _, row := range rows {
-		used[row.WorkerID]++
-	}
-	if s.localMember != nil {
-		for _, id := range sharing {
-			used[s.localMember.id] += used[id]
-		}
-	}
+	used, paused := s.places(rows, sharing)
 	report := capacityReport{Draining: s.draining, Templates: []templateCapacity{}, Workers: []workerCapacity{}}
 	for _, m := range s.workers {
 		entry := workerCapacity{WorkerID: m.id, Arch: m.decl.Arch, Driver: m.decl.Driver, Templates: []string{},
 			RefusedTemplates: map[string]string{}, Enrolled: true, Online: m.online, Lease: m.lease, MaxVMs: m.decl.MaxVMs,
-			UsedSlots: used[m.id], CPUs: m.decl.CPUs, MemoryMiB: m.decl.MemoryMiB, Error: m.err}
+			UsedSlots: used[m.id], Paused: paused[m.id], CPUs: m.decl.CPUs, MemoryMiB: m.decl.MemoryMiB, Error: m.err}
 		if m.local {
 			entry.HostMemory = local
+			entry.MaxPaused = s.cfg.MaxPaused
 		}
 		for template := range m.serves {
 			if s.admits(m, template) {
@@ -737,12 +789,14 @@ func (s *Service) capacity(w http.ResponseWriter, r *http.Request) {
 			report.TotalSlots += m.decl.MaxVMs
 			report.UsedSlots += used[m.id]
 			report.FreeSlots += max(0, m.decl.MaxVMs-used[m.id])
+			report.Paused += entry.Paused
+			report.MaxPaused += entry.MaxPaused
 		}
 		report.Workers = append(report.Workers, entry)
 	}
 	for _, id := range s.unenrolled(rows) {
 		report.Workers = append(report.Workers, workerCapacity{WorkerID: id, Templates: []string{}, RefusedTemplates: map[string]string{},
-			UsedSlots: used[id], Error: "worker is not enrolled; its sandboxes are unconfirmed until it is enrolled again or forgotten"})
+			UsedSlots: used[id], Paused: paused[id], Error: "worker is not enrolled; its sandboxes are unconfirmed until it is enrolled again or forgotten"})
 	}
 	for template, registered := range s.templates.byID {
 		entry := templateCapacity{TemplateID: template, Arch: registered.Arch}

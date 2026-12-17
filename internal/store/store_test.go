@@ -24,7 +24,7 @@ func TestDurableCapacityAndAttemptFence(t *testing.T) {
 	start := time.Now()
 	row := Row{ID: "first", TokenHash: make([]byte, 32), Metadata: "{}", JobID: "review", Attempt: 1,
 		TemplateID: "review", Image: "linux-arm64", WorkerID: "mac-local", Generation: 2, Started: start, Ends: start.Add(time.Hour)}
-	if _, err := ledger.Reserve(ctx, row, 1, testSlots); err != nil {
+	if _, err := ledger.Reserve(ctx, row, 1, false, testSlots); err != nil {
 		t.Fatal(err)
 	}
 	if err := ledger.Close(); err != nil {
@@ -41,18 +41,18 @@ func TestDurableCapacityAndAttemptFence(t *testing.T) {
 	second := row
 	second.ID = "second"
 	second.JobID = "other"
-	if _, err := ledger.Reserve(ctx, second, 1, testSlots); !errors.Is(err, ErrCapacity) {
+	if _, err := ledger.Reserve(ctx, second, 1, false, testSlots); !errors.Is(err, ErrCapacity) {
 		t.Fatalf("concurrency slot was released without proof of absence: %v", err)
 	}
 	if err := ledger.SetState(ctx, row.ID, "gone"); err != nil {
 		t.Fatal(err)
 	}
 	second.JobID = row.JobID
-	if _, err := ledger.Reserve(ctx, second, 1, testSlots); !errors.Is(err, ErrStale) {
+	if _, err := ledger.Reserve(ctx, second, 1, false, testSlots); !errors.Is(err, ErrStale) {
 		t.Fatalf("duplicate attempt after restart: %v", err)
 	}
 	second.Attempt = 2
-	if _, err := ledger.Reserve(ctx, second, 1, testSlots); err != nil {
+	if _, err := ledger.Reserve(ctx, second, 1, false, testSlots); err != nil {
 		t.Fatalf("new attempt should replace proved-gone slot: %v", err)
 	}
 }
@@ -73,7 +73,7 @@ func TestConcurrentReservationsDoNotOversubscribe(t *testing.T) {
 			row := Row{ID: string(rune('a' + i)), TokenHash: make([]byte, 32), Metadata: "{}",
 				TemplateID: "review", Image: "linux-arm64", WorkerID: "mac-local",
 				JobID: string(rune('A' + i)), Attempt: 1, Started: now, Ends: now.Add(time.Hour)}
-			_, err := ledger.Reserve(ctx, row, 1, testSlots)
+			_, err := ledger.Reserve(ctx, row, 1, false, testSlots)
 			results <- err
 		}(i)
 	}
@@ -127,7 +127,7 @@ func TestLegacyLedgerPreservesUnknownWorkerAndCapacity(t *testing.T) {
 	newRow := Row{ID: "new-vm", TokenHash: make([]byte, 32), Metadata: "{}", JobID: "new-job",
 		TemplateID: "review", Image: "linux-arm64", WorkerID: "mac-local", Attempt: 1,
 		Started: time.Now(), Ends: time.Now().Add(time.Minute)}
-	if _, err := ledger.Reserve(ctx, newRow, 2, []string{"slot-1", "slot-2"}); !errors.Is(err, ErrLegacySlot) {
+	if _, err := ledger.Reserve(ctx, newRow, 2, false, []string{"slot-1", "slot-2"}); !errors.Is(err, ErrLegacySlot) {
 		t.Fatalf("migration released an unconfirmed old VM: %v", err)
 	}
 }
@@ -141,7 +141,7 @@ func TestExtendAtLeastNeverShortens(t *testing.T) {
 	now := time.Now().UTC()
 	row := Row{ID: "sandboxd-" + strings.Repeat("c", 32), TokenHash: make([]byte, 32), Metadata: "{}", TemplateID: "t", Image: "i",
 		WorkerID: "w", Started: now, Ends: now.Add(time.Minute)}
-	if _, err := ledger.Reserve(context.Background(), row, 1, []string{"slot"}); err != nil {
+	if _, err := ledger.Reserve(context.Background(), row, 1, false, []string{"slot"}); err != nil {
 		t.Fatal(err)
 	}
 	if err := ledger.SetState(context.Background(), row.ID, "running"); err != nil {

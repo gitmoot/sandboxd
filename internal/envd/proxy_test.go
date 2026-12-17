@@ -29,15 +29,39 @@ type fakeE2B struct {
 	upstream *httptest.Server
 	dials    int
 	ports    []int
+	// paused refuses both tokens as the control plane does for a paused
+	// sandbox; PausedAccess then resumes it when autoResume is set (or
+	// answers refusal instead), counting wakes.
+	paused, autoResume bool
+	refusal            *Refusal
+	wakes              int
 }
 
 func (f *fakeE2B) IsE2B(id string) bool { return id == e2bID }
 func (f *fakeE2B) AuthorizeEnvd(id, token string) bool {
-	return id == e2bID && token == e2bToken
+	return id == e2bID && token == e2bToken && !f.paused
 }
 func (f *fakeE2B) EnvdToken(id string) (string, bool) { return e2bToken, id == e2bID }
 func (f *fakeE2B) AuthorizeTraffic(id, token string) bool {
-	return id == e2bID && token == e2bTrafficToken
+	return id == e2bID && token == e2bTrafficToken && !f.paused
+}
+func (f *fakeE2B) PausedAccess(_ context.Context, id, token string, traffic, wake bool) error {
+	want := e2bToken
+	if traffic {
+		want = e2bTrafficToken
+	}
+	if !f.paused || id != e2bID || token != want {
+		return ErrNotPaused
+	}
+	if !wake || !f.autoResume {
+		return &Refusal{Status: http.StatusConflict, Code: "paused", Message: "sandbox is paused"}
+	}
+	if f.refusal != nil {
+		return f.refusal
+	}
+	f.wakes++
+	f.paused = false
+	return nil
 }
 func (f *fakeE2B) SignedSandbox(signed func(string) bool) (string, bool) {
 	return e2bID, signed(e2bToken)

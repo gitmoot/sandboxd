@@ -42,6 +42,52 @@ type E2BSandboxes interface {
 	// DialPort opens a stream to a TCP port of the sandbox's guest loopback
 	// over its worker's host-to-guest channel.
 	DialPort(ctx context.Context, id string, port int) (net.Conn, error)
+	// PausedAccess is asked once AuthorizeEnvd or AuthorizeTraffic refused
+	// token (traffic: a traffic access token). When token is the sandbox's
+	// own and the sandbox is paused (or being paused or resumed), it
+	// returns nil once wake resumed a sandbox created with autoResume, and
+	// otherwise the *Refusal to answer: paused, or why the resume was
+	// refused. It returns ErrNotPaused for any other sandbox or token: the
+	// caller keeps its own refusal.
+	PausedAccess(ctx context.Context, id, token string, traffic, wake bool) error
+}
+
+// ErrNotPaused is PausedAccess for a sandbox that is not paused, or a token
+// that is not its own.
+var ErrNotPaused = errors.New("sandbox not paused or token invalid")
+
+// Refusal is a paused sandbox's answer: Status and Message in the route's
+// error format, Code as the X-Sandboxd-Refusal header and, when set,
+// RetryAfter as Retry-After (docs/compatibility.md).
+type Refusal struct {
+	Status     int
+	Code       string
+	Message    string
+	RetryAfter string
+}
+
+func (r *Refusal) Error() string { return r.Message }
+
+// header sets r's response headers.
+func (r *Refusal) header(w http.ResponseWriter) {
+	if r.Code != "" {
+		w.Header().Set("X-Sandboxd-Refusal", r.Code)
+	}
+	if r.RetryAfter != "" {
+		w.Header().Set("Retry-After", r.RetryAfter)
+	}
+}
+
+// paused asks PausedAccess about token once a credential check refused it,
+// and reports whether the request may go on (the sandbox resumed); refusal
+// is set when the answer is the sandbox's, nil when the caller keeps its own.
+func (p *Proxy) paused(r *http.Request, id, token string, traffic, wake bool) (resumed bool, refusal *Refusal) {
+	err := p.Sandboxes.PausedAccess(r.Context(), id, token, traffic, wake)
+	if err == nil {
+		return true, nil
+	}
+	errors.As(err, &refusal)
+	return false, refusal
 }
 
 // Proxy forwards an e2b sandbox's envd traffic, after sandboxd has checked
@@ -223,15 +269,36 @@ func (p *Proxy) serve(w http.ResponseWriter, r *http.Request) bool {
 	if !ok || !p.Sandboxes.IsE2B(id) {
 		return false
 	}
-	if status, message := p.authorized(r, id); status != 0 {
-		if r.URL.Path == "/health" {
+	if status, message, token := p.authorized(r, id); status != 0 {
+		// A valid token of a paused sandbox gets the paused answer, or
+		// wakes a sandbox created with autoResume; a health check never
+		// wakes one.
+		health := r.URL.Path == "/health"
+		var refusal *Refusal
+		if token != "" {
+			var resumed bool
+			if resumed, refusal = p.paused(r, id, token, false, !health); resumed {
+				status = 0
+			}
+		}
+		switch {
+		case status == 0:
+		case health:
 			// As Handler: E2B's edge answers 502 for a sandbox it cannot
 			// reach, which the SDKs' is_running reads as "not running".
+			if refusal != nil {
+				refusal.header(w)
+			}
 			jsonError(w, http.StatusBadGateway, "sandbox not running")
 			return true
+		case refusal != nil:
+			refusal.header(w)
+			jsonError(w, refusal.Status, refusal.Message)
+			return true
+		default:
+			jsonError(w, status, message)
+			return true
 		}
-		jsonError(w, status, message)
-		return true
 	}
 	ctx := context.WithValue(r.Context(), proxyTarget{}, guestHost(id, EnvdPort))
 	r = r.WithContext(ctx)
@@ -290,31 +357,32 @@ const unauthorizedEnvd = "unauthorized access, please provide a valid access tok
 
 // authorized checks the envd access token, or for a file transfer without
 // one, a URL signature made with it (E2B's v1 signing). It returns 0, or the
-// refusal's status and message (envd's own for an expired signature).
-func (p *Proxy) authorized(r *http.Request, id string) (int, string) {
+// refusal's status and message (envd's own for an expired signature) and the
+// token AuthorizeEnvd refused, if it got that far, for PausedAccess.
+func (p *Proxy) authorized(r *http.Request, id string) (int, string, string) {
 	if token := r.Header.Get("X-Access-Token"); token != "" {
 		if p.Sandboxes.AuthorizeEnvd(id, token) {
-			return 0, ""
+			return 0, "", ""
 		}
-		return http.StatusUnauthorized, unauthorizedEnvd
+		return http.StatusUnauthorized, unauthorizedEnvd, token
 	}
 	if r.URL.Path != "/files" || r.Method != http.MethodGet && r.Method != http.MethodPost {
-		return http.StatusUnauthorized, unauthorizedEnvd
+		return http.StatusUnauthorized, unauthorizedEnvd, ""
 	}
 	token, ok := p.Sandboxes.EnvdToken(id)
 	if !ok {
-		return http.StatusUnauthorized, unauthorizedEnvd
+		return http.StatusUnauthorized, unauthorizedEnvd, ""
 	}
 	valid, expired := fileSignature(r, token)
 	switch {
 	case !valid:
-		return http.StatusUnauthorized, unauthorizedEnvd
+		return http.StatusUnauthorized, unauthorizedEnvd, ""
 	case expired:
-		return http.StatusUnauthorized, "signature is already expired"
+		return http.StatusUnauthorized, "signature is already expired", ""
 	case !p.Sandboxes.AuthorizeEnvd(id, token):
-		return http.StatusUnauthorized, unauthorizedEnvd
+		return http.StatusUnauthorized, unauthorizedEnvd, token
 	}
-	return 0, ""
+	return 0, "", ""
 }
 
 // signatureLength is the length of a v1 file URL signature: "v1_" and the

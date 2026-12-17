@@ -54,8 +54,11 @@ type Row struct {
 	// AutoPause pauses the sandbox at its end time instead of destroying it
 	// (E2B autoPause). While paused, Ends is when its retention lapses.
 	AutoPause bool
-	Started   time.Time
-	Ends      time.Time
+	// AutoResume resumes the paused sandbox when an authorized request
+	// reaches its envd, a guest port or a tunnel (E2B autoResume).
+	AutoResume bool
+	Started    time.Time
+	Ends       time.Time
 }
 
 type Store struct {
@@ -175,7 +178,7 @@ func migrateIdentity(ctx context.Context, db *sql.DB) error {
 		{"worker_id", "TEXT NOT NULL DEFAULT ''"}, {"slot", "TEXT NOT NULL DEFAULT ''"},
 		{"cpus", "INTEGER NOT NULL DEFAULT 0"}, {"memory_mib", "INTEGER NOT NULL DEFAULT 0"},
 		{"lease", "INTEGER NOT NULL DEFAULT 0"}, {"profile", "TEXT NOT NULL DEFAULT ''"},
-		{"auto_pause", "INTEGER NOT NULL DEFAULT 0"},
+		{"auto_pause", "INTEGER NOT NULL DEFAULT 0"}, {"auto_resume", "INTEGER NOT NULL DEFAULT 0"},
 	} {
 		if existing[column.name] {
 			continue
@@ -202,8 +205,10 @@ func (s *Store) Close() error {
 // identities whose VMs use the same physical slots. Capacity and slots are
 // per worker; job fencing and the pre-slot guard span the whole ledger. An
 // exclusive filesystem lock also prevents a second service from reconciling
-// an in-flight Create in another process.
-func (s *Store) Reserve(ctx context.Context, row Row, maxVMs int, slots []string, sharing ...string) (slot string, err error) {
+// an in-flight Create in another process. With pausedApart a paused row
+// holds its slot but not one of maxVMs (the gateway's -max-paused bounds
+// paused rows instead, with slots beyond maxVMs for them).
+func (s *Store) Reserve(ctx context.Context, row Row, maxVMs int, pausedApart bool, slots []string, sharing ...string) (slot string, err error) {
 	if row.TemplateID == "" || row.Image == "" || row.WorkerID == "" {
 		return "", errors.New("sandbox template, image and worker identity are required")
 	}
@@ -233,15 +238,15 @@ func (s *Store) Reserve(ctx context.Context, row Row, maxVMs int, slots []string
 			return "", ErrStale
 		}
 	}
-	live, err := conn.QueryContext(ctx, "SELECT worker_id,slot FROM sandboxes WHERE "+liveState)
+	live, err := conn.QueryContext(ctx, "SELECT worker_id,slot,state FROM sandboxes WHERE "+liveState)
 	if err != nil {
 		return "", err
 	}
 	occupied := make(map[string]bool)
 	active, legacy := 0, false
 	for live.Next() {
-		var worker, held string
-		if err = live.Scan(&worker, &held); err != nil {
+		var worker, held, state string
+		if err = live.Scan(&worker, &held, &state); err != nil {
 			live.Close()
 			return "", err
 		}
@@ -249,7 +254,9 @@ func (s *Store) Reserve(ctx context.Context, row Row, maxVMs int, slots []string
 		if worker != row.WorkerID && !slices.Contains(sharing, worker) {
 			continue
 		}
-		active++
+		if !pausedApart || state != "paused" {
+			active++
+		}
 		occupied[held] = true
 	}
 	err = live.Err()
@@ -272,9 +279,9 @@ func (s *Store) Reserve(ctx context.Context, row Row, maxVMs int, slots []string
 	if slot == "" {
 		return "", ErrCapacity
 	}
-	_, err = conn.ExecContext(ctx, `INSERT INTO sandboxes(id,token_hash,metadata,job_id,attempt,generation,fence,state,template_id,image,worker_id,slot,cpus,memory_mib,lease,profile,auto_pause,started_ns,ends_ns)
-		VALUES(?,?,?,?,?,?,?,'reserved',?,?,?,?,?,?,?,?,?,?,?)`, row.ID, row.TokenHash, row.Metadata, row.JobID, row.Attempt, row.Generation, row.Fence,
-		row.TemplateID, row.Image, row.WorkerID, slot, row.CPUs, row.MemoryMiB, row.Lease, row.Profile, row.AutoPause, row.Started.UnixNano(), row.Ends.UnixNano())
+	_, err = conn.ExecContext(ctx, `INSERT INTO sandboxes(id,token_hash,metadata,job_id,attempt,generation,fence,state,template_id,image,worker_id,slot,cpus,memory_mib,lease,profile,auto_pause,auto_resume,started_ns,ends_ns)
+		VALUES(?,?,?,?,?,?,?,'reserved',?,?,?,?,?,?,?,?,?,?,?,?)`, row.ID, row.TokenHash, row.Metadata, row.JobID, row.Attempt, row.Generation, row.Fence,
+		row.TemplateID, row.Image, row.WorkerID, slot, row.CPUs, row.MemoryMiB, row.Lease, row.Profile, row.AutoPause, row.AutoResume, row.Started.UnixNano(), row.Ends.UnixNano())
 	if err != nil {
 		return "", err
 	}
@@ -288,7 +295,7 @@ func scanRow(scanner interface{ Scan(...any) error }) (Row, error) {
 	var row Row
 	var start, end int64
 	err := scanner.Scan(&row.ID, &row.TokenHash, &row.Metadata, &row.JobID, &row.Attempt, &row.Generation, &row.Fence, &row.State,
-		&row.TemplateID, &row.Image, &row.WorkerID, &row.Slot, &row.CPUs, &row.MemoryMiB, &row.Lease, &row.Profile, &row.AutoPause, &start, &end)
+		&row.TemplateID, &row.Image, &row.WorkerID, &row.Slot, &row.CPUs, &row.MemoryMiB, &row.Lease, &row.Profile, &row.AutoPause, &row.AutoResume, &start, &end)
 	if err == nil {
 		row.Started = time.Unix(0, start).UTC()
 		row.Ends = time.Unix(0, end).UTC()
@@ -296,7 +303,7 @@ func scanRow(scanner interface{ Scan(...any) error }) (Row, error) {
 	return row, err
 }
 
-const columns = "id,token_hash,metadata,job_id,attempt,generation,fence,state,template_id,image,worker_id,slot,cpus,memory_mib,lease,profile,auto_pause,started_ns,ends_ns"
+const columns = "id,token_hash,metadata,job_id,attempt,generation,fence,state,template_id,image,worker_id,slot,cpus,memory_mib,lease,profile,auto_pause,auto_resume,started_ns,ends_ns"
 
 func (s *Store) Get(ctx context.Context, id string) (Row, error) {
 	return scanRow(s.db.QueryRowContext(ctx, "SELECT "+columns+" FROM sandboxes WHERE id=?", id))
@@ -430,7 +437,8 @@ func (s *Store) Adopt(ctx context.Context, id string, lease int64) error {
 }
 
 // Transition moves row id from state from to state to with a new end time
-// and auto-pause choice, and reports whether the row was in state from.
+// and auto-pause choice, and reports whether the row was in state from. The
+// auto-resume choice is the create's and never changes.
 func (s *Store) Transition(ctx context.Context, id, from, to string, ends time.Time, autoPause bool) (bool, error) {
 	result, err := s.db.ExecContext(ctx, "UPDATE sandboxes SET state=?, ends_ns=?, auto_pause=? WHERE id=? AND state=?",
 		to, ends.UnixNano(), autoPause, id, from)

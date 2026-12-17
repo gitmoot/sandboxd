@@ -74,6 +74,12 @@ type Config struct {
 	// destroyed; 0 means DefaultPauseRetention. Pause and resume are served
 	// only when the local driver can pause (vm.Pauser).
 	PauseRetention time.Duration
+	// MaxPaused, when above 0, keeps paused sandboxes of the local worker
+	// apart from its MaxVMs: they hold up to MaxPaused further slots
+	// (Slots must cover MaxVMs+MaxPaused), a pause beyond it is refused and
+	// a resume needs one of MaxVMs free. 0 counts a paused sandbox against
+	// MaxVMs, like a running one.
+	MaxPaused int
 }
 
 // Remote is one enrolled worker reached through its own transport.
@@ -126,6 +132,9 @@ type Service struct {
 	closing   bool
 	// draining (guarded by mu) refuses every new sandbox; see Drain.
 	draining bool
+	// wakes (guarded by mu) is the auto-resume in flight per sandbox, which
+	// concurrent requests for it wait on instead of resuming again.
+	wakes map[string]*wakeCall
 }
 
 // Open creates the durable ledger before accepting any VM allocations. The
@@ -133,8 +142,11 @@ type Service struct {
 // HTTP requests. driver may be nil for a gateway that runs no local VMs.
 func Open(ctx context.Context, path string, driver vm.Driver, cfg Config) (*Service, error) {
 	if cfg.APIKey == "" || cfg.Domain == "" || strings.ContainsAny(cfg.Domain, "/:*? #@\t\r\n") ||
-		cfg.MaxTTL < time.Second || cfg.MaxTTL/time.Second > math.MaxInt32 || cfg.ReadyTimeout < 0 || cfg.PauseRetention < 0 {
+		cfg.MaxTTL < time.Second || cfg.MaxTTL/time.Second > math.MaxInt32 || cfg.ReadyTimeout < 0 || cfg.PauseRetention < 0 || cfg.MaxPaused < 0 {
 		return nil, errors.New("invalid sandbox control configuration")
+	}
+	if cfg.MaxPaused > 0 && (driver == nil || cfg.MaxVMs+cfg.MaxPaused > len(cfg.Slots)) {
+		return nil, errors.New("max paused sandboxes need a local driver with a slot network for every running and paused sandbox")
 	}
 	if driver == nil && len(cfg.Workers) == 0 {
 		return nil, errors.New("sandbox control needs a local driver or an enrolled worker")
@@ -226,7 +238,7 @@ func Open(ctx context.Context, path string, driver vm.Driver, cfg Config) (*Serv
 	}
 	s := &Service{ledger: ledger, cfg: cfg, templates: templates, tokenKey: slices.Clone(cfg.TokenSecret), workers: members, byID: make(map[string]*member, len(members)),
 		busy: make(map[string]chan struct{}), apiHash: sha256.Sum256([]byte(cfg.APIKey)), stop: make(chan struct{}), done: make(chan struct{}),
-		signers: make(map[string]string), volumes: cfg.Volumes, egress: cfg.Egress}
+		signers: make(map[string]string), volumes: cfg.Volumes, egress: cfg.Egress, wakes: make(map[string]*wakeCall)}
 	s.volumeTransferSlots = make(chan struct{}, vm.MaxVolumeTransfers)
 	rows, err := ledger.Active(ctx)
 	if err != nil {
@@ -234,7 +246,7 @@ func Open(ctx context.Context, path string, driver vm.Driver, cfg Config) (*Serv
 		return nil, err
 	}
 	for _, row := range rows {
-		if row.State == "running" && rowProfile(row.Profile) == ProfileE2B {
+		if keepsCredentials(row.State) && rowProfile(row.Profile) == ProfileE2B {
 			s.indexSigner(row.ID)
 		}
 	}
@@ -264,11 +276,17 @@ func bootsHardened(driver vm.Driver) bool {
 	return ok
 }
 
-// setState records row id's state. A row that leaves "running" leaves the
-// signed-URL index too.
+// setState records row id's state. A row that leaves the running and paused
+// states revokes its tunnel leases and leaves the signed-URL index; one
+// that starts pausing only ends its open tunnel streams. A paused sandbox's
+// leases and signed URLs stay valid so they get the paused answer, or wake
+// a sandbox created with autoResume.
 func (s *Service) setState(ctx context.Context, id, state string) error {
 	err := s.ledger.SetState(ctx, id, state)
-	if state != "running" {
+	switch {
+	case state == "pausing":
+		s.endTunnelStreams(id)
+	case !keepsCredentials(state):
 		s.revokeSandboxTunnels(id)
 		s.signersMu.Lock()
 		delete(s.signers, id)
@@ -277,7 +295,19 @@ func (s *Service) setState(ctx context.Context, id, state string) error {
 	return err
 }
 
-// indexSigner adds running e2b sandbox id to the signed-URL index.
+// keepsCredentials reports whether a row in state keeps its tunnel leases
+// and signed-URL index entry: running, or paused, pausing or resuming.
+func keepsCredentials(state string) bool {
+	return state == "running" || pausedState(state)
+}
+
+// pausedState reports whether state is paused or on the way in or out.
+func pausedState(state string) bool {
+	return state == "paused" || state == "pausing" || state == "resuming"
+}
+
+// indexSigner adds running (or paused) e2b sandbox id to the signed-URL
+// index.
 func (s *Service) indexSigner(id string) {
 	token := s.envdToken(id)
 	s.signersMu.Lock()

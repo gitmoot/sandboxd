@@ -181,7 +181,7 @@ func TestPauseRefusals(t *testing.T) {
 	}
 	refused(http.MethodPost, "/sandboxes/"+id+"/pause", map[string]any{"memory": false}, refusePauseFilesystem)
 	refused(http.MethodPost, "/v2/sandboxes", json.RawMessage(`{"templateID":"base","autoPause":true,"autoPauseMemory":false}`), refusePauseFilesystem)
-	refused(http.MethodPost, "/v2/sandboxes", json.RawMessage(`{"templateID":"base","autoPause":true,"autoResume":{"enabled":true}}`), "autoResume is not supported")
+	refused(http.MethodPost, "/v2/sandboxes", json.RawMessage(`{"templateID":"base","autoPause":true,"autoResume":{"enabled":true,"timeout":5}}`), "autoResume is not supported")
 	if instance, _ := driver.instance(id); !instance.Running {
 		t.Fatalf("refused pause touched the VM: %+v", instance)
 	}

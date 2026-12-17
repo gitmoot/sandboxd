@@ -2,6 +2,7 @@ package control
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"log"
@@ -24,10 +25,18 @@ const defaultResumeTimeout = 15
 // GET still describes them. A paused row holds its slot and capacity until
 // it is resumed, deleted, or its retention (Config.PauseRetention, kept as
 // the row's end time) lapses; reconciliation then destroys it like any
-// expired sandbox. A failed pause or resume leaves the row in its prior
-// state, and reconciliation destroys a VM that is no longer in it. Once
-// Close starts, pauses and resumes are refused (503), and Close waits for
-// those in flight to settle their rows before it closes the ledger.
+// expired sandbox. With Config.MaxPaused a paused row holds one of the
+// MaxPaused slots beyond MaxVMs instead (a pause beyond it is refused, 409
+// paused-capacity, and an auto-pause beyond it destroys the sandbox), and
+// a resume needs one of MaxVMs free (409 capacity). A failed pause or
+// resume leaves the row in its prior state, and reconciliation destroys a
+// VM that is no longer in it. Once Close starts, pauses and resumes are
+// refused (503), and Close waits for those in flight to settle their rows
+// before it closes the ledger.
+//
+// A paused sandbox keeps its envd token, traffic token, tunnel leases and
+// signed-URL index entry: they get 409 paused on its envd, guest ports and
+// tunnels, or resume it first (wake) when it was created with autoResume.
 
 type pauseRequest struct {
 	Memory *bool `json:"memory"`
@@ -97,6 +106,20 @@ func (s *Service) pause(w http.ResponseWriter, r *http.Request, id string) {
 		s.mu.Unlock()
 		s.fail(w, ProfileE2B, http.StatusConflict, fmt.Sprintf("sandbox %q is not running", id))
 		return
+	}
+	if s.cfg.MaxPaused > 0 {
+		_, paused, err := s.localPlaces(r.Context())
+		if err != nil {
+			s.mu.Unlock()
+			s.fail(w, ProfileE2B, http.StatusServiceUnavailable, "sandbox state unavailable")
+			return
+		}
+		if paused >= s.cfg.MaxPaused {
+			s.mu.Unlock()
+			s.writeRefusal(w, ProfileE2B, &refusal{status: http.StatusConflict, code: refusalPausedCapacity,
+				message: fmt.Sprintf("paused sandbox capacity exhausted: %d sandboxes are paused (-max-paused)", paused)})
+			return
+		}
 	}
 	if err := s.setState(r.Context(), id, "pausing"); err != nil {
 		s.mu.Unlock()
@@ -198,45 +221,81 @@ func (s *Service) resume(w http.ResponseWriter, r *http.Request, id string) {
 // autoPause, when set, replaces the sandbox's choice. The caller checked
 // that id is a present e2b sandbox on the local worker.
 func (s *Service) resumeSandbox(w http.ResponseWriter, r *http.Request, id string, ttl time.Duration, autoPause *bool) {
+	row, err := s.resumeRow(r.Context(), id, ttl, autoPause)
+	var ref *refusal
+	switch {
+	case err == nil:
+		jsonResponse(w, http.StatusCreated, s.e2bResponse(row))
+	case errors.As(err, &ref):
+		s.writeRefusal(w, ProfileE2B, ref)
+	case errors.Is(err, sql.ErrNoRows):
+		s.fail(w, ProfileE2B, http.StatusNotFound, fmt.Sprintf("sandbox %q not found", id))
+	case errors.Is(err, errResumeRunning):
+		s.fail(w, ProfileE2B, http.StatusConflict, fmt.Sprintf("sandbox %q is already running", id))
+	default:
+		s.fail(w, ProfileE2B, http.StatusConflict, fmt.Sprintf("sandbox %q is being paused or resumed", id))
+	}
+}
+
+var (
+	// errResumeRunning is the resume of a sandbox that runs and is idle.
+	errResumeRunning = errors.New("sandbox is already running")
+	// errResumeBusy is the resume of a sandbox being paused or resumed, or
+	// busy otherwise.
+	errResumeBusy = errors.New("sandbox is being paused or resumed")
+)
+
+// resumeRow resumes paused sandbox id for ttl, the one resume path of
+// resume, connect and an autoResume wake; autoPause, when set, replaces
+// the sandbox's choice. It returns the running row, or sql.ErrNoRows,
+// errResumeRunning, errResumeBusy or the *refusal to answer (draining,
+// capacity, memory floor, closing, failed). The caller checked that id is
+// a present e2b sandbox on the local worker.
+func (s *Service) resumeRow(ctx context.Context, id string, ttl time.Duration, autoPause *bool) (store.Row, error) {
 	s.mu.Lock()
 	if s.closing {
 		s.mu.Unlock()
-		s.writeRefusal(w, ProfileE2B, &refusal{status: http.StatusServiceUnavailable, message: "service closing", code: refusalServiceClosing})
-		return
+		return store.Row{}, &refusal{status: http.StatusServiceUnavailable, message: "service closing", code: refusalServiceClosing}
 	}
-	row, err := s.ledger.Get(r.Context(), id)
+	row, err := s.ledger.Get(ctx, id)
 	switch {
 	case err != nil || released(row):
 		s.mu.Unlock()
-		s.fail(w, ProfileE2B, http.StatusNotFound, fmt.Sprintf("sandbox %q not found", id))
-		return
+		return store.Row{}, sql.ErrNoRows
 	case row.State == "running" && s.busy[id] == nil:
 		s.mu.Unlock()
-		s.fail(w, ProfileE2B, http.StatusConflict, fmt.Sprintf("sandbox %q is already running", id))
-		return
+		return store.Row{}, errResumeRunning
 	case row.State != "paused" || s.busy[id] != nil:
 		s.mu.Unlock()
-		s.fail(w, ProfileE2B, http.StatusConflict, fmt.Sprintf("sandbox %q is being paused or resumed", id))
-		return
+		return store.Row{}, errResumeBusy
 	}
-	// Only the resume of a paused sandbox is refused while draining; the
-	// answers above stay what they are outside drain mode.
+	// Only the resume of a paused sandbox is refused while draining or
+	// full; the answers above stay what they are outside drain mode.
 	if s.draining {
 		s.mu.Unlock()
-		s.writeRefusal(w, ProfileE2B, errDraining)
-		return
+		return store.Row{}, errDraining
 	}
-	if err := s.setState(r.Context(), id, "resuming"); err != nil {
+	if s.cfg.MaxPaused > 0 {
+		running, _, err := s.localPlaces(ctx)
+		if err != nil {
+			s.mu.Unlock()
+			return store.Row{}, stateUnavailable
+		}
+		if running >= s.cfg.MaxVMs {
+			s.mu.Unlock()
+			return store.Row{}, &refusal{status: http.StatusConflict, message: "sandbox capacity exhausted: the local worker runs -max-vms sandboxes", code: refusalCapacity}
+		}
+	}
+	if err := s.setState(ctx, id, "resuming"); err != nil {
 		s.mu.Unlock()
-		s.writeRefusal(w, ProfileE2B, stateUnavailable)
-		return
+		return store.Row{}, stateUnavailable
 	}
 	s.markBusy(id)
 	s.lifecycle.Add(1)
 	s.mu.Unlock()
 	defer s.lifecycle.Done()
 
-	ctx := context.WithoutCancel(r.Context())
+	ctx = context.WithoutCancel(ctx)
 	resumeCtx, cancel := context.WithTimeout(ctx, workerSlowTimeout)
 	resumeErr := s.pauser.Resume(resumeCtx, id)
 	cancel()
@@ -250,13 +309,12 @@ func (s *Service) resumeSandbox(w http.ResponseWriter, r *http.Request, id strin
 		}
 		switch {
 		case errors.Is(resumeErr, vm.ErrMemoryPressure):
-			s.writeRefusal(w, ProfileE2B, &refusal{status: http.StatusServiceUnavailable, message: "worker host memory is below its floor; retry later", code: refusalMemoryFloor})
+			return store.Row{}, &refusal{status: http.StatusServiceUnavailable, message: "worker host memory is below its floor; retry later", code: refusalMemoryFloor}
 		case errors.Is(resumeErr, vm.ErrNotPaused):
-			s.fail(w, ProfileE2B, http.StatusConflict, fmt.Sprintf("sandbox %q is not paused", id))
+			return store.Row{}, &refusal{status: http.StatusConflict, message: fmt.Sprintf("sandbox %q is not paused", id)}
 		default:
-			s.writeRefusal(w, ProfileE2B, &refusal{status: http.StatusServiceUnavailable, message: "sandbox resume failed", code: refusalLaunchFailed})
+			return store.Row{}, &refusal{status: http.StatusServiceUnavailable, message: "sandbox resume failed", code: refusalLaunchFailed}
 		}
-		return
 	}
 	if autoPause != nil {
 		row.AutoPause = *autoPause
@@ -266,9 +324,10 @@ func (s *Service) resumeSandbox(w http.ResponseWriter, r *http.Request, id strin
 	if err != nil || !running {
 		// The row stays resuming and settled: reconciliation destroys the VM.
 		log.Printf("sandbox %s: record resume: %v (row moved: %t)", id, err, !running)
-		s.writeRefusal(w, ProfileE2B, stateUnavailable)
-		return
+		return store.Row{}, stateUnavailable
 	}
 	s.indexSigner(id)
-	jsonResponse(w, http.StatusCreated, s.e2bResponse(row))
+	// Leases minted before the pause stay capped at the sandbox's lifetime.
+	s.capTunnelLeases(id, row.Ends)
+	return row, nil
 }

@@ -55,6 +55,13 @@ func (p *Proxy) serveTunnel(w http.ResponseWriter, r *http.Request) {
 	defer p.releaseStream(id)
 	guest, err := service.OpenTunnel(r.Context(), id, port, tokens[0])
 	if err != nil {
+		var refusal *Refusal
+		if errors.As(err, &refusal) {
+			// A paused sandbox's lease, unless the open resumed it.
+			refusal.header(w)
+			http.Error(w, refusal.Message, refusal.Status)
+			return
+		}
 		status := http.StatusBadGateway
 		if errors.Is(err, ErrTunnelUnauthorized) {
 			status = http.StatusForbidden
