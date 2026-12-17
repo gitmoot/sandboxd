@@ -19,10 +19,12 @@ const fcClaimDir = "/run/sandboxd-fc"
 // startFirecracker claims the instance, then arms the host firewall before
 // any guest work. Guests that survived a daemon kill keep running behind the
 // table, which outlives the daemon. The returned shutdown destroys every
-// guest, then removes the table and the claim. cpus and memoryMiB are the
+// guest, then removes the table and the claim. After a clean exit with
+// -fc-keep-guests and the table still intact, it only stops snapshot builds
+// and leaves guests, table and claim for the next start. cpus and memoryMiB are the
 // VM shape this host serves (-cpus, -memory-mib), templateShapes the further
 // shapes registered templates give its VMs.
-func startFirecracker(ctx context.Context, f firecrackerFlags, images, slots []string, cpus, memoryMiB int, templateShapes []vm.Shape) (isolatedDriver, func(context.Context) error, error) {
+func startFirecracker(ctx context.Context, f firecrackerFlags, images, slots []string, cpus, memoryMiB int, templateShapes []vm.Shape) (isolatedDriver, func(context.Context, bool) error, error) {
 	binary := *f.firecracker
 	if binary == "" {
 		binary = filepath.Join(*f.root, "bin", "firecracker")
@@ -69,9 +71,22 @@ func startFirecracker(ctx context.Context, f firecrackerFlags, images, slots []s
 		defer close(eventsDone)
 		driver.WatchFirewallEvents(eventsCtx)
 	}()
-	shutdown := func(ctx context.Context) error {
+	shutdown := func(ctx context.Context, clean bool) error {
 		stopEvents()
 		<-eventsDone
+		if clean && *f.keepGuests {
+			// A loss found after the daemon stopped watching (during the
+			// shutdown grace period) must not leave guests behind it.
+			if err := driver.Ready(ctx); err != nil {
+				log.Printf("not keeping Firecracker guests: isolation check failed: %v", err)
+			} else {
+				if err := driver.Detach(ctx); err != nil {
+					return fmt.Errorf("leave Firecracker guests running: %w", err)
+				}
+				log.Printf("left running Firecracker guests and table inet %s for the next start (-fc-keep-guests)", driver.HostTable())
+				return nil
+			}
+		}
 		if err := driver.CleanupGuests(ctx); err != nil {
 			return fmt.Errorf("leave firewall armed; guest cleanup failed: %w", err)
 		}

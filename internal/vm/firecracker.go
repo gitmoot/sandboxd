@@ -698,6 +698,16 @@ func (d *FirecrackerDriver) Disarm(ctx context.Context) error {
 	return d.releaseClaim()
 }
 
+// Detach stops snapshot builds and collections (stopBuilds, which removes a
+// build's VM) and leaves everything else: running and paused VMs, the host
+// table, the cgroup parent and the claim stay as a daemon kill leaves them,
+// for the next start's Arm and the control plane's reconciliation to take
+// back. The exiting daemon calls it; a guest operation still under way then
+// ends with the process, as after a crash.
+func (d *FirecrackerDriver) Detach(ctx context.Context) error {
+	return d.stopBuilds(ctx)
+}
+
 // CleanupGuests destroys every VM this driver owns except paused ones (kept
 // for Resume after the next start), after stopping snapshot builds and
 // collections (stopBuilds): a build still running removes its VM.

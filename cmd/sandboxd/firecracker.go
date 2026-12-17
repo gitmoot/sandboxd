@@ -29,6 +29,7 @@ type firecrackerFlags struct {
 	hostPort                           *int
 	bootTimeout                        *time.Duration
 	consoleLog, balloon, snapshots     *bool
+	keepGuests                         *bool
 	deny                               *egress.PrefixFlags
 	volumeBudgetMiB, volumeMiB         *int
 	volumeDir                          *string
@@ -60,6 +61,8 @@ func addFirecrackerFlags(flags *flag.FlagSet) firecrackerFlags {
 		consoleLog:  flags.Bool("fc-console-log", false, "firecracker: keep each guest's serial console in its jail for debugging"),
 		balloon: flags.Bool("fc-balloon", false, "firecracker: give each VM a balloon device with free page reporting, "+
 			"and have an idle guest drop its caches, so memory the guest no longer uses goes back to the host (needs CONFIG_PAGE_REPORTING in the guest kernel)"),
+		keepGuests: flags.Bool("fc-keep-guests", false, "firecracker: on a clean shutdown (SIGTERM, SIGINT) leave running guests, the host table and the cgroup parent "+
+			"in place for the next start to take back, as a daemon crash would; default destroys every guest that is not paused"),
 		deny:            deny,
 		volumeBudgetMiB: flags.Int("fc-volume-budget-mib", 0, "firecracker gateway: total MiB of durable e2b volumes; 0 (the default) disables volumes"),
 		volumeMiB:       flags.Int("fc-volume-mib", 512, "firecracker gateway: size of each new volume"),

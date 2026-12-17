@@ -1034,6 +1034,43 @@ func TestFirecrackerReconcilesAfterRestart(t *testing.T) {
 	}
 }
 
+// A clean shutdown with -fc-keep-guests detaches: the running guest, the
+// host table and the cgroup parent stay, and the next start serves the
+// same VM.
+func TestFirecrackerDetachKeepsRunningGuests(t *testing.T) {
+	d, host, cfg := newTestFirecracker(t)
+	ctx := context.Background()
+	if _, err := d.Create(ctx, Spec{ID: fcTestID, Image: cfg.Images[0], Network: "sbx0", CPUs: 1, MemoryMiB: 512}); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.Detach(ctx); err != nil {
+		t.Fatal(err)
+	}
+	host.mu.Lock()
+	firewall, parent := host.firewall, host.parent
+	host.mu.Unlock()
+	if firewall == "" || !parent {
+		t.Fatalf("detach removed host state: firewall=%q parent=%v", firewall, parent)
+	}
+	restarted, err := newFirecrackerDriver(cfg, host)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := restarted.Arm(ctx); err != nil {
+		t.Fatal(err)
+	}
+	list, err := restarted.List(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := []Instance{{ID: fcTestID, Running: true, Network: "sbx0"}}; !slices.Equal(list, want) {
+		t.Fatalf("list after restart = %+v, want %+v", list, want)
+	}
+	if code, err := restarted.Run(ctx, fcTestID, Command{Args: []string{"true"}}, io.Discard, io.Discard); err != nil || code != 0 {
+		t.Fatalf("kept VM after restart: code=%d err=%v", code, err)
+	}
+}
+
 func TestFirecrackerInventoryFailsOnForeignState(t *testing.T) {
 	d, host, _ := newTestFirecracker(t)
 	host.cgroups["not-a-sandbox"] = true
