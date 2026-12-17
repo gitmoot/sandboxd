@@ -56,6 +56,14 @@ type Server struct {
 	Restore func(entropy []byte, unixNano int64) error
 
 	next atomic.Int64
+
+	// tagOutputBytes and tagGrace replace TagOutputBytes and TagGrace when
+	// set (by tests).
+	tagOutputBytes int64
+	tagGrace       time.Duration
+
+	tagsMu sync.Mutex
+	tags   map[string]*tagged
 }
 
 // SocketConn wraps an accepted connection socket for ServeConn. The socket
@@ -86,7 +94,15 @@ func (s *Server) ServeConn(conn io.ReadWriteCloser) {
 	case OpPing:
 		result = Result{Features: s.Features}
 	case OpExec:
-		result = s.exec(conn, reader, request)
+		if request.Tag == "" {
+			result = s.exec(conn, reader, request)
+		} else if result = s.execTagged(conn, reader, request); result.Error == "" {
+			return
+		}
+	case OpAttach:
+		if result = s.attach(conn, reader, request); result.Error == "" {
+			return
+		}
 	case OpWrite:
 		result = s.write(reader, request)
 	case OpDial:
@@ -282,18 +298,20 @@ func lookPath(name string, env []string, dir string) (string, error) {
 	return "", exec.ErrNotFound
 }
 
-func (s *Server) exec(conn io.Writer, reader *bufio.Reader, request Request) Result {
+// checkExec validates an OpExec request and returns its working directory;
+// a non-empty Error refuses it.
+func (s *Server) checkExec(request Request) (string, Result) {
 	if len(request.Args) == 0 || request.Args[0] == "" {
-		return Result{Error: "empty guest command"}
+		return "", Result{Error: "empty guest command"}
 	}
 	for _, arg := range request.Args {
 		if strings.ContainsRune(arg, 0) {
-			return Result{Error: "NUL in guest command"}
+			return "", Result{Error: "NUL in guest command"}
 		}
 	}
 	for key, value := range request.Env {
 		if !envName.MatchString(key) || strings.ContainsRune(value, 0) {
-			return Result{Error: fmt.Sprintf("unsafe guest environment variable %q", key)}
+			return "", Result{Error: fmt.Sprintf("unsafe guest environment variable %q", key)}
 		}
 	}
 	dir := request.Dir
@@ -301,7 +319,52 @@ func (s *Server) exec(conn io.Writer, reader *bufio.Reader, request Request) Res
 		dir = s.Dir
 	}
 	if !validPath(dir) {
-		return Result{Error: fmt.Sprintf("unsafe guest working directory %q", dir)}
+		return "", Result{Error: fmt.Sprintf("unsafe guest working directory %q", dir)}
+	}
+	return dir, Result{}
+}
+
+// startExec starts a checked request's command in its own process group. A
+// command that cannot start gets its message on stderr and the exit status
+// a shell would report, with a nil Cmd.
+func (s *Server) startExec(request Request, dir string, stdout, stderr io.Writer) (*exec.Cmd, Result) {
+	env := mergeEnv(s.Env, request.Env)
+	path, err := lookPath(request.Args[0], env, dir)
+	if err != nil {
+		fmt.Fprintf(stderr, "sandboxd-agent: %s: command not found\n", request.Args[0])
+		return nil, Result{Code: 127}
+	}
+	cmd := &exec.Cmd{Path: path, Args: request.Args, Env: env, Dir: dir, Stdout: stdout, Stderr: stderr, WaitDelay: s.WaitDelay}
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true, Credential: s.Credential}
+	if err := cmd.Start(); err != nil {
+		fmt.Fprintf(stderr, "sandboxd-agent: %s: %v\n", request.Args[0], err)
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, Result{Code: 127}
+		}
+		return nil, Result{Code: 126}
+	}
+	return cmd, Result{}
+}
+
+// exitResult reports how a started command ended, from its Wait error.
+func exitResult(cmd *exec.Cmd, err error) Result {
+	if cmd.ProcessState == nil {
+		return Result{Error: err.Error()}
+	}
+	status, ok := cmd.ProcessState.Sys().(syscall.WaitStatus)
+	if !ok {
+		return Result{Error: "unknown guest wait status"}
+	}
+	if status.Signaled() {
+		return Result{Code: 128 + int(status.Signal())}
+	}
+	return Result{Code: status.ExitStatus()}
+}
+
+func (s *Server) exec(conn io.Writer, reader *bufio.Reader, request Request) Result {
+	dir, refused := s.checkExec(request)
+	if refused.Error != "" {
+		return refused
 	}
 	var mu sync.Mutex
 	stdout := frameWriter{mu: &mu, conn: conn, kind: FrameStdout}
@@ -312,20 +375,9 @@ func (s *Server) exec(conn io.Writer, reader *bufio.Reader, request Request) Res
 	if err != nil {
 		return Result{Error: err.Error()}
 	}
-	env := mergeEnv(s.Env, request.Env)
-	path, err := lookPath(request.Args[0], env, dir)
-	if err != nil {
-		fmt.Fprintf(stderr, "sandboxd-agent: %s: command not found\n", request.Args[0])
-		return Result{Code: 127}
-	}
-	cmd := &exec.Cmd{Path: path, Args: request.Args, Env: env, Dir: dir, Stdout: stdout, Stderr: stderr, WaitDelay: s.WaitDelay}
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true, Credential: s.Credential}
-	if err := cmd.Start(); err != nil {
-		fmt.Fprintf(stderr, "sandboxd-agent: %s: %v\n", request.Args[0], err)
-		if errors.Is(err, os.ErrNotExist) {
-			return Result{Code: 127}
-		}
-		return Result{Code: 126}
+	cmd, failed := s.startExec(request, dir, stdout, stderr)
+	if cmd == nil {
+		return failed
 	}
 	// The host never writes after the request; a read returning means it
 	// closed or canceled the request, so the whole process group is killed.
@@ -345,17 +397,7 @@ func (s *Server) exec(conn io.Writer, reader *bufio.Reader, request Request) Res
 	killMu.Lock()
 	close(finished)
 	killMu.Unlock()
-	if cmd.ProcessState == nil {
-		return Result{Error: err.Error()}
-	}
-	status, ok := cmd.ProcessState.Sys().(syscall.WaitStatus)
-	if !ok {
-		return Result{Error: "unknown guest wait status"}
-	}
-	if status.Signaled() {
-		return Result{Code: 128 + int(status.Signal())}
-	}
-	return Result{Code: status.ExitStatus()}
+	return exitResult(cmd, err)
 }
 
 func (s *Server) write(reader *bufio.Reader, request Request) Result {

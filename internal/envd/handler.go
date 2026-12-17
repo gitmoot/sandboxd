@@ -16,6 +16,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/gitmoot/sandboxd/internal/guestagent"
 	"github.com/gitmoot/sandboxd/internal/vm"
 )
 
@@ -54,7 +55,8 @@ type Guest interface {
 	Run(ctx context.Context, id string, cmd vm.Command, stdout, stderr io.Writer) (exitCode int, err error)
 }
 
-// Handler exposes only file upload and process start for an owned VM.
+// Handler exposes only file upload, process start and process connect
+// (re-attach to a tagged command) for an owned VM.
 type Handler struct {
 	Driver     Guest
 	Authorizer Authorizer
@@ -64,6 +66,74 @@ type Handler struct {
 	GatewayHost    string
 	MaxUploadBytes int64
 	MaxOutputBytes int64
+
+	// detachMu guards detached and closing (closed by Detach); streams
+	// counts the process streams running.
+	detachMu sync.Mutex
+	detached bool
+	closing  chan struct{}
+	streams  sync.WaitGroup
+}
+
+// Detach ends every running process stream without cancelling its
+// process: each ends with an "unavailable" error, a tagged command keeps
+// running for process.Process/Connect (an untagged one is killed by its
+// guest once its connection closes), and the sandbox is kept. A later
+// process request is answered the same way. Detach returns once every
+// stream ended, or when ctx ends.
+func (h *Handler) Detach(ctx context.Context) {
+	h.detachMu.Lock()
+	if !h.detached {
+		h.detached = true
+		if h.closing != nil {
+			close(h.closing)
+		}
+	}
+	h.detachMu.Unlock()
+	ended := make(chan struct{})
+	go func() {
+		h.streams.Wait()
+		close(ended)
+	}()
+	select {
+	case <-ended:
+	case <-ctx.Done():
+	}
+}
+
+// track counts a new process stream and returns the channel Detach closes;
+// false once Detach ran.
+func (h *Handler) track() (<-chan struct{}, bool) {
+	h.detachMu.Lock()
+	defer h.detachMu.Unlock()
+	if h.detached {
+		return nil, false
+	}
+	if h.closing == nil {
+		h.closing = make(chan struct{})
+	}
+	h.streams.Add(1)
+	return h.closing, true
+}
+
+// Shutdown stops server as the daemon's clean exit does: open requests get
+// grace to finish, so a process that ends within it still delivers its end
+// event; then guest (nil when the server has none) detaches the process
+// streams still open, and server closes every connection left. It reports
+// whether connections were still open after grace, and server.Close's
+// error.
+func Shutdown(server *http.Server, guest *Handler, grace time.Duration) (bool, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), grace)
+	defer cancel()
+	if server.Shutdown(ctx) == nil {
+		return false, nil
+	}
+	if guest != nil {
+		detachCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		guest.Detach(detachCtx)
+		cancel()
+	}
+	return true, server.Close()
 }
 
 // Routes serves the guest data-plane paths with guest and every other path
@@ -76,7 +146,7 @@ func Routes(guest http.Handler, e2b *Proxy, api http.Handler) http.Handler {
 		if e2b.serve(w, r) {
 			return
 		}
-		if r.URL.Path == "/files" || r.URL.Path == "/process.Process/Start" || r.URL.Path == "/health" {
+		if r.URL.Path == "/files" || r.URL.Path == "/process.Process/Start" || r.URL.Path == "/process.Process/Connect" || r.URL.Path == "/health" {
 			guest.ServeHTTP(w, r)
 			return
 		}
@@ -119,6 +189,8 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.upload(w, r, id, token)
 	case "/process.Process/Start":
 		h.start(w, r, id, token)
+	case "/process.Process/Connect":
+		h.connect(w, r, id, token)
 	default:
 		http.NotFound(w, r)
 	}
@@ -224,36 +296,68 @@ type startRequest struct {
 		Dir     string            `json:"cwd"`
 	} `json:"process"`
 	Stdin bool `json:"stdin"`
+	// Tag makes the command re-attachable through process.Process/Connect.
+	Tag string `json:"tag"`
 }
 
-func (h *Handler) start(w http.ResponseWriter, r *http.Request, id, token string) {
+// connectRequest is E2B's ConnectRequest with sandboxd's per-stream offsets:
+// the bytes of each stream the client already received.
+type connectRequest struct {
+	Process struct {
+		Tag *string `json:"tag"`
+		PID *uint32 `json:"pid"`
+	} `json:"process"`
+	StdoutOffset int64 `json:"stdoutOffset"`
+	StderrOffset int64 `json:"stderrOffset"`
+}
+
+// processFrame checks a process request's connect headers and returns its
+// single request frame, or answers 400 and returns false.
+func processFrame(w http.ResponseWriter, r *http.Request) (http.Flusher, []byte, bool) {
 	if r.Method != http.MethodPost || r.Header.Get("Content-Type") != connectMediaType || r.Header.Get("connect-protocol-version") != "1" {
 		http.Error(w, "invalid process request", http.StatusBadRequest)
-		return
+		return nil, nil, false
 	}
 	flusher, ok := w.(http.Flusher)
 	if !ok {
 		http.Error(w, "streaming unavailable", http.StatusServiceUnavailable)
-		return
+		return nil, nil, false
 	}
 	var header [5]byte
 	if _, err := io.ReadFull(r.Body, header[:]); err != nil || header[0] != 0 || binary.BigEndian.Uint32(header[1:]) > maxStartBytes {
 		http.Error(w, "invalid process frame", http.StatusBadRequest)
-		return
+		return nil, nil, false
 	}
 	payload := make([]byte, int(binary.BigEndian.Uint32(header[1:])))
 	if r.ContentLength != int64(5+len(payload)) {
 		http.Error(w, "invalid process frame length", http.StatusBadRequest)
-		return
+		return nil, nil, false
 	}
 	if _, err := io.ReadFull(r.Body, payload); err != nil {
 		http.Error(w, "invalid process frame", http.StatusBadRequest)
+		return nil, nil, false
+	}
+	return flusher, payload, true
+}
+
+// decodeOne decodes payload, which must hold exactly one JSON value.
+func decodeOne(payload []byte, value any) bool {
+	decoder := json.NewDecoder(bytes.NewReader(payload))
+	return decoder.Decode(value) == nil && decoder.Decode(new(any)) == io.EOF
+}
+
+func (h *Handler) start(w http.ResponseWriter, r *http.Request, id, token string) {
+	flusher, payload, ok := processFrame(w, r)
+	if !ok {
 		return
 	}
 	var request startRequest
-	decoder := json.NewDecoder(bytes.NewReader(payload))
-	if err := decoder.Decode(&request); err != nil || decoder.Decode(new(any)) != io.EOF || request.Stdin || strings.TrimSpace(request.Process.Command) == "" || len(request.Process.Args) > 512 || !safeGuestDir(request.Process.Dir) {
+	if !decodeOne(payload, &request) || request.Stdin || strings.TrimSpace(request.Process.Command) == "" || len(request.Process.Args) > 512 || !safeGuestDir(request.Process.Dir) {
 		http.Error(w, "invalid process payload", http.StatusBadRequest)
+		return
+	}
+	if request.Tag != "" && !guestagent.ValidTag(request.Tag) {
+		http.Error(w, "invalid process tag: use 1-64 characters of [a-z0-9-]", http.StatusBadRequest)
 		return
 	}
 	if len(request.Process.Env) > 256 {
@@ -266,29 +370,138 @@ func (h *Handler) start(w http.ResponseWriter, r *http.Request, id, token string
 			return
 		}
 	}
-	w.Header().Set("Content-Type", connectMediaType)
-	w.Header().Set("connect-protocol-version", "1")
-	w.WriteHeader(http.StatusOK)
-	flusher.Flush()
+	stream := h.newStream(w, flusher)
+	command := vm.Command{Args: append([]string{request.Process.Command}, request.Process.Args...), Dir: request.Process.Dir, Env: request.Process.Env, User: "user", Tag: request.Tag}
+	h.stream(r, id, token, stream, request.Tag, func(ctx context.Context, stdout, stderr io.Writer, onStart func(int)) (int, error) {
+		command.OnStart = onStart
+		return h.Driver.Run(ctx, id, command, stdout, stderr)
+	})
+}
+
+// connect re-attaches to a tagged command (E2B's process.Process/Connect,
+// selected by tag only) and streams the same events as start: start, the
+// output after the request's offsets, end.
+func (h *Handler) connect(w http.ResponseWriter, r *http.Request, id, token string) {
+	flusher, payload, ok := processFrame(w, r)
+	if !ok {
+		return
+	}
+	var request connectRequest
+	if !decodeOne(payload, &request) {
+		http.Error(w, "invalid process payload", http.StatusBadRequest)
+		return
+	}
+	if request.Process.Tag == nil {
+		http.Error(w, "connect needs process.tag; connecting by pid is not supported", http.StatusBadRequest)
+		return
+	}
+	tag := *request.Process.Tag
+	if request.Process.PID != nil || !guestagent.ValidTag(tag) || request.StdoutOffset < 0 || request.StderrOffset < 0 {
+		http.Error(w, "invalid process payload: give only process.tag (1-64 characters of [a-z0-9-]) and non-negative stdoutOffset/stderrOffset", http.StatusBadRequest)
+		return
+	}
+	attacher, ok := h.Driver.(vm.Attacher)
+	var err error
+	if ok {
+		err = attacher.Attachable(r.Context(), id)
+	}
+	if !ok || errors.Is(err, vm.ErrAttachUnsupported) {
+		http.Error(w, vm.ErrAttachUnsupported.Error(), http.StatusNotImplemented)
+		return
+	}
+	// Any other failure to check recurs in Attach, which reports it.
+	stream := h.newStream(w, flusher)
+	attachment := vm.Attachment{Tag: tag, StdoutOffset: request.StdoutOffset, StderrOffset: request.StderrOffset}
+	h.stream(r, id, token, stream, tag, func(ctx context.Context, stdout, stderr io.Writer, onStart func(int)) (int, error) {
+		attachment.OnStart = onStart
+		return attacher.Attach(ctx, id, attachment, stdout, stderr)
+	})
+}
+
+// refusals are the tagged-command errors that leave the guest's commands as
+// they were: the stream ends with their connect code and the sandbox is
+// kept.
+var refusals = []struct {
+	err     error
+	code    string
+	message string
+}{
+	{vm.ErrAttachUnsupported, "unimplemented", vm.ErrAttachUnsupported.Error()},
+	{guestagent.ErrUnknownTag, "not_found", "no command with this tag in the sandbox (never started, or its record was freed)"},
+	{guestagent.ErrTagInUse, "already_exists", "a command with this tag is still running or its end was not delivered yet; connect to it instead"},
+	{guestagent.ErrTooManyTags, "resource_exhausted", "the sandbox keeps its maximum of tagged commands"},
+	{guestagent.ErrOutputDropped, "out_of_range", "an offset is below the oldest output still kept for this tag"},
+	{guestagent.ErrOffsetBeyondEnd, "out_of_range", "an offset is past the output the process wrote"},
+	{guestagent.ErrReplaced, "aborted", "a newer process.Process/Connect stream took over this process, which keeps running; sandbox kept"},
+}
+
+func (h *Handler) newStream(w http.ResponseWriter, flusher http.Flusher) *eventWriter {
 	limit := h.MaxOutputBytes
 	if limit <= 0 {
 		limit = defaultMaxOutput
 	}
-	stream := &eventWriter{w: w, flush: flusher, outputLimit: limit}
+	w.Header().Set("Content-Type", connectMediaType)
+	w.Header().Set("connect-protocol-version", "1")
+	w.WriteHeader(http.StatusOK)
+	flusher.Flush()
+	return &eventWriter{w: w, flush: flusher, outputLimit: limit}
+}
+
+// stream runs one guest command through run and writes its events: start
+// (with the tag of a tagged command), data and end. Detach ends the run
+// with guestagent.ErrDetached: a tagged command keeps running for Connect,
+// and the sandbox is kept.
+func (h *Handler) stream(r *http.Request, id, token string, stream *eventWriter, tag string, run func(ctx context.Context, stdout, stderr io.Writer, onStart func(int)) (int, error)) {
+	closing, ok := h.track()
+	if !ok {
+		_ = stream.errorFrame("unavailable", "sandboxd is shutting down; sandbox kept")
+		return
+	}
+	defer h.streams.Done()
+	ctx, cancel := context.WithCancelCause(r.Context())
+	defer cancel(nil)
+	go func() {
+		select {
+		case <-closing:
+			cancel(guestagent.ErrDetached)
+		case <-ctx.Done():
+		}
+	}()
 	started := false
-	command := vm.Command{Args: append([]string{request.Process.Command}, request.Process.Args...), Dir: request.Process.Dir, Env: request.Process.Env, User: "user"}
-	command.OnStart = func(pid int) {
+	onStart := func(pid int) {
 		if pid > 0 {
 			started = true
-			_ = stream.event(map[string]any{"event": map[string]any{"start": map[string]int{"pid": pid}}})
+			start := map[string]any{"pid": pid}
+			if tag != "" {
+				start["tag"] = tag
+			}
+			_ = stream.event(map[string]any{"event": map[string]any{"start": start}})
 		}
 	}
-	code, err := h.Driver.Run(r.Context(), id, command, &outputWriter{stream: stream, kind: "stdout"}, &outputWriter{stream: stream, kind: "stderr"})
+	code, err := run(ctx, &outputWriter{stream: stream, kind: "stdout"}, &outputWriter{stream: stream, kind: "stderr"}, onStart)
 	stream.outputMu.Lock()
 	outputErr := stream.outputErr
 	stream.outputMu.Unlock()
+	if err != nil && outputErr == nil {
+		// A refusal reached the guest, which kept its commands as they
+		// were, even if the caller went away meanwhile.
+		for _, refusal := range refusals {
+			if errors.Is(err, refusal.err) {
+				_ = stream.errorFrame(refusal.code, refusal.message)
+				return
+			}
+		}
+		if r.Context().Err() == nil && errors.Is(context.Cause(ctx), guestagent.ErrDetached) {
+			message := "sandboxd is shutting down; sandbox kept"
+			if tag != "" {
+				message += "; the command keeps running: re-attach with process.Process/Connect"
+			}
+			_ = stream.errorFrame("unavailable", message)
+			return
+		}
+	}
 	if err != nil && outputErr == nil && retryable(r, err) {
-		_ = stream.frame(2, []byte(`{"error":{"code":"unavailable","message":"guest temporarily unreachable; sandbox kept"}}`))
+		_ = stream.errorFrame("unavailable", "guest temporarily unreachable; sandbox kept")
 		return
 	}
 	if err != nil || outputErr != nil || !started {
@@ -316,6 +529,15 @@ type eventWriter struct {
 	outputBytes int64
 	outputErr   error
 	outputLimit int64
+}
+
+// errorFrame ends the stream with a connect error.
+func (s *eventWriter) errorFrame(code, message string) error {
+	body, err := json.Marshal(map[string]any{"error": map[string]string{"code": code, "message": message}})
+	if err != nil {
+		return err
+	}
+	return s.frame(2, body)
 }
 
 func (s *eventWriter) event(event any) error {

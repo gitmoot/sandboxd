@@ -337,6 +337,9 @@ func (d *Driver) Run(ctx context.Context, id string, command vm.Command, stdout,
 	if err != nil {
 		return 0, err
 	}
+	if command.Tag != "" {
+		return 0, vm.ErrAttachUnsupported
+	}
 	if len(command.Args) == 0 || command.Args[0] == "" {
 		return 0, errors.New("empty guest command")
 	}

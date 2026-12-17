@@ -176,9 +176,43 @@ func contextErr(ctx context.Context, err error) error {
 // Exec runs a command and streams its output. onStart receives the agent's
 // positive correlation ID once the request is accepted. A transport failure
 // or a truncated stream is an error, never an exit status.
+//
+// A tagged request (Request.Tag) needs an agent reporting FeatureAttach. When
+// ctx ends, Exec cancels the command with FrameCancel before closing conn,
+// unless ctx's cause is ErrDetached: the command then keeps running in the
+// guest, for Attach. A later Attach to the tag ends this stream with
+// ErrReplaced; the command keeps running.
 func Exec(ctx context.Context, conn io.ReadWriteCloser, request Request, stdout, stderr io.Writer, onStart func(int)) (int, error) {
-	defer closeOnCancel(ctx, conn)()
 	request.Op = OpExec
+	return command(ctx, conn, request, request.Tag != "", stdout, stderr, onStart)
+}
+
+// Attach re-attaches to the tagged command tag of an agent reporting
+// FeatureAttach: it streams the command's output from stdoutOffset and
+// stderrOffset (bytes of each stream already received), its live output and
+// its exit status. ctx ending cancels the command as in a tagged Exec. An
+// unknown tag is ErrUnknownTag, an offset below what the agent kept
+// ErrOutputDropped, and a later Attach to the tag ends this one with
+// ErrReplaced.
+func Attach(ctx context.Context, conn io.ReadWriteCloser, tag string, stdoutOffset, stderrOffset int64, stdout, stderr io.Writer, onStart func(int)) (int, error) {
+	request := Request{Op: OpAttach, Tag: tag, StdoutOffset: stdoutOffset, StderrOffset: stderrOffset}
+	return command(ctx, conn, request, true, stdout, stderr, onStart)
+}
+
+// cancelOnDone closes conn when ctx ends, first writing FrameCancel when
+// cancellable and ctx was not ended with ErrDetached. The returned stop must
+// be called.
+func cancelOnDone(ctx context.Context, conn io.WriteCloser, cancellable bool) func() bool {
+	return context.AfterFunc(ctx, func() {
+		if cancellable && !errors.Is(context.Cause(ctx), ErrDetached) {
+			_ = WriteFrame(conn, FrameCancel, nil)
+		}
+		_ = conn.Close()
+	})
+}
+
+func command(ctx context.Context, conn io.ReadWriteCloser, request Request, cancellable bool, stdout, stderr io.Writer, onStart func(int)) (int, error) {
+	defer cancelOnDone(ctx, conn, cancellable)()
 	if err := WriteRequest(conn, request); err != nil {
 		return 0, contextErr(ctx, err)
 	}
@@ -207,6 +241,11 @@ func Exec(ctx context.Context, conn io.ReadWriteCloser, request Request, stdout,
 				w = stderr
 			}
 			if _, err := w.Write(payload); err != nil {
+				// The caller cannot take the output: give the command up,
+				// as closing an untagged command's connection does.
+				if cancellable {
+					_ = WriteFrame(conn, FrameCancel, nil)
+				}
 				return 0, err
 			}
 		case FrameResult:
@@ -215,7 +254,7 @@ func Exec(ctx context.Context, conn io.ReadWriteCloser, request Request, stdout,
 				return 0, fmt.Errorf("malformed guest agent result: %w", err)
 			}
 			if result.Error != "" {
-				return 0, errors.New(result.Error)
+				return 0, reasonErr(result)
 			}
 			if !started {
 				return 0, errors.New("guest command result without start")

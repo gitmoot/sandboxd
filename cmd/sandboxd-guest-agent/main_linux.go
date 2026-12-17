@@ -374,7 +374,7 @@ func serve(envd bool) error {
 		// A restored guest is reseeded and its clock set before the host
 		// hands it out (guestagent.OpRestore).
 		Restore:  guestagent.ApplyRestore,
-		Features: []string{guestagent.FeatureRestore},
+		Features: []string{guestagent.FeatureRestore, guestagent.FeatureAttach},
 	}
 	if envd {
 		server.DialHost = "127.0.0.1"

@@ -36,6 +36,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"net"
 	"regexp"
@@ -164,6 +165,10 @@ type Member interface {
 	// Console returns an envd guest's kept console output (vm.ConsoleReader);
 	// it fails with vm.ErrNoConsole when the worker keeps none for the VM.
 	vm.ConsoleReader
+	// Attach re-attaches to a tagged command (vm.Attacher); a member that
+	// cannot keep tagged commands fails with vm.ErrAttachUnsupported, and
+	// refuses a tagged Run the same way.
+	vm.Attacher
 }
 
 type local struct {
@@ -212,6 +217,22 @@ func (l *local) DialTunnel(ctx context.Context, id string, port int) (net.Conn, 
 		return nil, vm.ErrNoEnvd
 	}
 	return dialer.DialTunnel(ctx, id, port)
+}
+
+func (l *local) Attachable(ctx context.Context, id string) error {
+	attacher, ok := l.Driver.(vm.Attacher)
+	if !ok {
+		return vm.ErrAttachUnsupported
+	}
+	return attacher.Attachable(ctx, id)
+}
+
+func (l *local) Attach(ctx context.Context, id string, attachment vm.Attachment, stdout, stderr io.Writer) (int, error) {
+	attacher, ok := l.Driver.(vm.Attacher)
+	if !ok {
+		return 0, vm.ErrAttachUnsupported
+	}
+	return attacher.Attach(ctx, id, attachment, stdout, stderr)
 }
 
 func (l *local) CreateUntil(ctx context.Context, spec vm.Spec, _ time.Time) (vm.Instance, error) {

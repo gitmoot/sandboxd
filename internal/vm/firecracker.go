@@ -190,6 +190,11 @@ type FirecrackerDriver struct {
 	// them.
 	writesMu sync.Mutex
 	writes   map[*fcWrite]struct{}
+
+	// attaches caches, per VM, whether its guest agent keeps tagged
+	// commands (agentAttaches); Destroy forgets the VM.
+	attachMu sync.Mutex
+	attaches map[string]bool
 }
 
 var (
@@ -199,6 +204,7 @@ var (
 	_ Volumes            = (*FirecrackerDriver)(nil)
 	_ EgressPolicies     = (*FirecrackerDriver)(nil)
 	_ HostMemoryReporter = (*FirecrackerDriver)(nil)
+	_ Attacher           = (*FirecrackerDriver)(nil)
 )
 
 // fcHost is every host operation the driver performs outside Root. The
@@ -1438,6 +1444,11 @@ func (d *FirecrackerDriver) Run(ctx context.Context, id string, command Command,
 	if err := d.running(id); err != nil {
 		return 0, err
 	}
+	if command.Tag != "" {
+		if err := d.agentAttaches(ctx, id); err != nil {
+			return 0, err
+		}
+	}
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	conn, err := d.dialAgent(runCtx, id)
@@ -1450,7 +1461,7 @@ func (d *FirecrackerDriver) Run(ctx context.Context, id string, command Command,
 		failed <- err
 		cancel()
 	})
-	code, err := guestagent.Exec(runCtx, conn, guestagent.Request{Args: command.Args, Dir: command.Dir, Env: command.Env}, stdout, stderr, command.OnStart)
+	code, err := guestagent.Exec(runCtx, conn, guestagent.Request{Args: command.Args, Dir: command.Dir, Env: command.Env, Tag: command.Tag}, stdout, stderr, command.OnStart)
 	unwatch()
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		return 0, ctxErr
@@ -1464,6 +1475,71 @@ func (d *FirecrackerDriver) Run(ctx context.Context, id string, command Command,
 		return 0, err
 	}
 	return code, nil
+}
+
+// agentAttaches confirms VM id's guest agent keeps tagged commands: an
+// older agent ignores a tag and would run the command untagged. An agent's
+// features do not change while its VM lives, so the answer is asked once
+// per VM.
+func (d *FirecrackerDriver) agentAttaches(ctx context.Context, id string) error {
+	d.attachMu.Lock()
+	attaches, known := d.attaches[id]
+	d.attachMu.Unlock()
+	if !known {
+		conn, err := d.dialAgent(ctx, id)
+		if err != nil {
+			return err
+		}
+		features, err := guestagent.Ping(ctx, conn)
+		_ = conn.Close()
+		if err != nil {
+			return err
+		}
+		attaches = slices.Contains(features, guestagent.FeatureAttach)
+		d.attachMu.Lock()
+		if d.attaches == nil {
+			d.attaches = make(map[string]bool)
+		}
+		d.attaches[id] = attaches
+		d.attachMu.Unlock()
+	}
+	if !attaches {
+		return ErrAttachUnsupported
+	}
+	return nil
+}
+
+func (d *FirecrackerDriver) forgetAttaches(id string) {
+	d.attachMu.Lock()
+	defer d.attachMu.Unlock()
+	delete(d.attaches, id)
+}
+
+// Attachable reports whether VM id runs and its guest agent keeps tagged
+// commands (Attacher).
+func (d *FirecrackerDriver) Attachable(ctx context.Context, id string) error {
+	if err := d.running(id); err != nil {
+		return err
+	}
+	return d.agentAttaches(ctx, id)
+}
+
+// Attach re-attaches to a tagged command of VM id (Attacher). Cancelling
+// ctx cancels the command unless its cause is guestagent.ErrDetached.
+func (d *FirecrackerDriver) Attach(ctx context.Context, id string, attachment Attachment, stdout, stderr io.Writer) (int, error) {
+	if err := d.Attachable(ctx, id); err != nil {
+		return 0, err
+	}
+	conn, err := d.dialAgent(ctx, id)
+	if err != nil {
+		return 0, err
+	}
+	defer conn.Close()
+	code, err := guestagent.Attach(ctx, conn, attachment.Tag, attachment.StdoutOffset, attachment.StderrOffset, stdout, stderr, attachment.OnStart)
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return 0, ctxErr
+	}
+	return code, err
 }
 
 // Usage samples the VMM cgroup twice: CPU from usage_usec, memory against
@@ -1596,6 +1672,7 @@ func (d *FirecrackerDriver) destroy(ctx context.Context, id string, syncVolume b
 	// Keep the console until the VM is gone, so a logs request racing this
 	// delete sees output or "not running", never "keeps no console".
 	defer d.dropConsole(id)
+	defer d.forgetAttaches(id)
 	vm, found, err := d.lookup(id)
 	if err != nil {
 		return err
