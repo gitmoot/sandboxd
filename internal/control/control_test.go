@@ -228,8 +228,8 @@ func TestMemoryFloorRefusalAndCapacityReport(t *testing.T) {
 	defer s.Close()
 	// Below its memory floor the worker refuses with the retryable 503.
 	got := request(t, s, http.MethodPost, "/sandboxes", createBody("job-A", 1))
-	if got.Code != http.StatusServiceUnavailable || !strings.Contains(got.Body.String(), "memory is below its floor") {
-		t.Fatalf("create below the memory floor: %d %s", got.Code, got.Body.String())
+	if got.Code != http.StatusServiceUnavailable || !strings.Contains(got.Body.String(), "memory is below its floor") || got.Header().Get("X-Sandboxd-Refusal") != "memory-floor" || got.Header().Get("Retry-After") != "" {
+		t.Fatalf("create below the memory floor: %d %s %v", got.Code, got.Body.String(), got.Header())
 	}
 	local := workerReport(t, readCapacity(t, s), "mac-local")
 	if local.HostMemory == nil || *local.HostMemory != (hostMemory{TotalMiB: 64 << 10, AvailableMiB: 3 << 10, FloorMiB: 4 << 10, PressureSome10: 1.5}) {

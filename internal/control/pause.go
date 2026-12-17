@@ -204,6 +204,11 @@ func (s *Service) resumeSandbox(w http.ResponseWriter, r *http.Request, id strin
 		s.fail(w, ProfileE2B, http.StatusServiceUnavailable, "service closing")
 		return
 	}
+	if s.draining {
+		s.mu.Unlock()
+		s.writeRefusal(w, ProfileE2B, errDraining)
+		return
+	}
 	row, err := s.ledger.Get(r.Context(), id)
 	switch {
 	case err != nil || released(row):
@@ -221,7 +226,7 @@ func (s *Service) resumeSandbox(w http.ResponseWriter, r *http.Request, id strin
 	}
 	if err := s.setState(r.Context(), id, "resuming"); err != nil {
 		s.mu.Unlock()
-		s.fail(w, ProfileE2B, http.StatusServiceUnavailable, "sandbox state unavailable")
+		s.writeRefusal(w, ProfileE2B, stateUnavailable)
 		return
 	}
 	s.markBusy(id)
@@ -243,7 +248,7 @@ func (s *Service) resumeSandbox(w http.ResponseWriter, r *http.Request, id strin
 		}
 		switch {
 		case errors.Is(resumeErr, vm.ErrMemoryPressure):
-			s.fail(w, ProfileE2B, http.StatusServiceUnavailable, "worker host memory is below its floor; retry later")
+			s.writeRefusal(w, ProfileE2B, &refusal{status: http.StatusServiceUnavailable, message: "worker host memory is below its floor; retry later", code: refusalMemoryFloor})
 		case errors.Is(resumeErr, vm.ErrNotPaused):
 			s.fail(w, ProfileE2B, http.StatusConflict, fmt.Sprintf("sandbox %q is not paused", id))
 		default:

@@ -124,6 +124,8 @@ type Service struct {
 	// that wait) refuses new ones from every caller, so no Add follows it.
 	lifecycle sync.WaitGroup
 	closing   bool
+	// draining (guarded by mu) refuses every new sandbox; see Drain.
+	draining bool
 }
 
 // Open creates the durable ledger before accepting any VM allocations. The
@@ -738,12 +740,12 @@ func (s *Service) create(w http.ResponseWriter, r *http.Request) {
 	}
 	idBytes, err := randomHex(16)
 	if err != nil {
-		unavailable(w)
+		s.writeRefusal(w, ProfileStrict, stateUnavailable)
 		return
 	}
 	token, err := randomHex(32)
 	if err != nil {
-		unavailable(w)
+		s.writeRefusal(w, ProfileStrict, stateUnavailable)
 		return
 	}
 	hash := sha256.Sum256([]byte(token))
@@ -752,12 +754,11 @@ func (s *Service) create(w http.ResponseWriter, r *http.Request) {
 		TemplateID: template.ID, Profile: string(ProfileStrict), Attempt: owner.attempt, Generation: owner.generation,
 		Fence: request.Metadata["daemon_fencing_token"], Started: started, Ends: started.Add(ttl)}
 	if err := s.launch(r.Context(), &row, placement{}); err != nil {
-		var refusal *refusal
-		if errors.As(err, &refusal) {
-			apiError(w, refusal.status, refusal.message)
-		} else {
-			unavailable(w)
+		var refused *refusal
+		if !errors.As(err, &refused) {
+			refused = stateUnavailable
 		}
+		s.writeRefusal(w, ProfileStrict, refused)
 		return
 	}
 	response := struct {
@@ -797,6 +798,10 @@ func (s *Service) launch(ctx context.Context, row *store.Row, place placement) e
 	s.reconcileAll(reconcileCtx)
 	cancel()
 	s.mu.Lock()
+	if s.draining {
+		s.mu.Unlock()
+		return errDraining
+	}
 	m, spec, err := s.admit(ctx, row, place)
 	if err != nil {
 		s.mu.Unlock()
@@ -837,21 +842,21 @@ func (s *Service) launch(ctx context.Context, row *store.Row, place placement) e
 		// learns why, while the row is held exactly as for any failed start.
 		switch {
 		case errors.Is(err, vm.ErrVolumeTransferBusy):
-			return &refusal{http.StatusConflict, "volume storage operation in progress"}
+			return &refusal{status: http.StatusConflict, message: "volume storage operation in progress"}
 		case errors.Is(err, vm.ErrVolumeInUse):
-			return &refusal{http.StatusConflict, "volume is attached to another sandbox"}
+			return &refusal{status: http.StatusConflict, message: "volume is attached to another sandbox"}
 		case errors.Is(err, vm.ErrVolumeNotFound):
 			// Deleted between the name lookup and Create.
-			return &refusal{http.StatusNotFound, "volume not found"}
+			return &refusal{status: http.StatusNotFound, message: "volume not found"}
 		case errors.Is(err, vm.ErrVolumeMountPath):
-			return &refusal{http.StatusBadRequest, "volume mount path not supported by this worker"}
+			return &refusal{status: http.StatusBadRequest, message: "volume mount path not supported by this worker"}
 		case errors.Is(err, vm.ErrImageTooOld):
 			// The operator's image, not the request, is wrong; retrying
 			// cannot help, so never the retryable 503.
-			return &refusal{http.StatusInternalServerError, "template image does not support this sandbox's hardening or volume; the operator must rebuild it"}
+			return &refusal{status: http.StatusInternalServerError, message: "template image does not support this sandbox's hardening or volume; the operator must rebuild it"}
 		case errors.Is(err, vm.ErrMemoryPressure):
 			// The worker's memory floor: retryable once guests go away.
-			return &refusal{http.StatusServiceUnavailable, "worker host memory is below its floor; retry later"}
+			return &refusal{status: http.StatusServiceUnavailable, message: "worker host memory is below its floor; retry later", code: refusalMemoryFloor}
 		}
 		return errLaunch
 	}
