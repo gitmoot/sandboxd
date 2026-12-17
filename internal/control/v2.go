@@ -211,7 +211,7 @@ func (s *Service) createV2(w http.ResponseWriter, r *http.Request) {
 	}
 	idBytes, err := randomHex(16)
 	if err != nil {
-		s.fail(w, ProfileE2B, http.StatusServiceUnavailable, "sandbox state unavailable")
+		s.writeRefusal(w, ProfileE2B, stateUnavailable)
 		return
 	}
 	id := "sandboxd-" + idBytes
@@ -222,12 +222,11 @@ func (s *Service) createV2(w http.ResponseWriter, r *http.Request) {
 		TemplateID: template.ID, Profile: string(ProfileE2B), Attempt: fence.attempt, Generation: fence.generation,
 		Fence: metadata["daemon_fencing_token"], AutoPause: autoPause, Started: started, Ends: started.Add(ttl)}
 	if err := s.launch(r.Context(), &row, placement{volume: mount, egress: egress, hardened: template.Hardened, autoPause: autoPause}); err != nil {
-		var refusal *refusal
-		if errors.As(err, &refusal) {
-			s.fail(w, ProfileE2B, refusal.status, refusal.message)
-		} else {
-			s.fail(w, ProfileE2B, http.StatusServiceUnavailable, "sandbox state unavailable")
+		var refused *refusal
+		if !errors.As(err, &refused) {
+			refused = stateUnavailable
 		}
+		s.writeRefusal(w, ProfileE2B, refused)
 		return
 	}
 	// envd is the guest's entrypoint; until its /init the sandbox has

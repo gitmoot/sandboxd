@@ -300,6 +300,21 @@ func run(ctx context.Context, args []string) (runErr error) {
 			return err
 		}
 		defer service.Close()
+		// SIGUSR1 drains before a restart: new sandboxes are refused until
+		// the process exits (docs/compatibility.md).
+		drain := make(chan os.Signal, 1)
+		signal.Notify(drain, syscall.SIGUSR1)
+		defer signal.Stop(drain)
+		go func() {
+			for {
+				select {
+				case <-drain:
+					service.Drain()
+				case <-ctx.Done():
+					return
+				}
+			}
+		}()
 		guest := &envd.Handler{Driver: service.Guests(), Authorizer: service, Domain: *domain, GatewayHost: *gatewayHost}
 		handler = envd.Routes(guest, portProxy(service, *domain, *gatewayHost, *portHosts, *portStreams), service.Handler())
 	}

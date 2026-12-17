@@ -221,7 +221,9 @@ func TestFailedPauseKeepsTheSandboxRunning(t *testing.T) {
 	driver.pauseError = nil
 	expectStatus(t, s, http.MethodPost, "/sandboxes/"+id+"/pause", nil, http.StatusNoContent)
 	driver.resumeError = vm.ErrMemoryPressure
-	expectStatus(t, s, http.MethodPost, "/sandboxes/"+id+"/resume", nil, http.StatusServiceUnavailable)
+	if got := request(t, s, http.MethodPost, "/sandboxes/"+id+"/resume", nil); got.Code != http.StatusServiceUnavailable || got.Header().Get("X-Sandboxd-Refusal") != "memory-floor" {
+		t.Fatalf("resume below the memory floor: %d %v", got.Code, got.Header())
+	}
 	if described := describedSandbox(t, s, id); described.State != "paused" {
 		t.Fatalf("after a failed resume: %+v", described)
 	}

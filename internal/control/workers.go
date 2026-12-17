@@ -99,12 +99,65 @@ type member struct {
 
 // refusal is a create that provably allocated nothing, or one whose volume
 // the driver found in use (its row is then held like any failed start).
+// code, when set, goes out as the X-Sandboxd-Refusal header so a client
+// tells retryable 503s apart without parsing text.
 type refusal struct {
 	status  int
 	message string
+	code    string
 }
 
 func (r *refusal) Error() string { return r.message }
+
+// X-Sandboxd-Refusal values (docs/compatibility.md, "Draining before a
+// restart").
+const (
+	refusalDraining         = "draining"
+	refusalMemoryFloor      = "memory-floor"
+	refusalStateUnavailable = "state-unavailable"
+)
+
+// drainRetryAfter is the Retry-After, in seconds, of a create refused while
+// draining.
+const drainRetryAfter = "30"
+
+// errDraining refuses a create or resume while the service drains.
+var errDraining = &refusal{status: http.StatusServiceUnavailable, message: "draining: sandboxd is restarting; retry later", code: refusalDraining}
+
+// writeRefusal answers a refused create or resume: the X-Sandboxd-Refusal
+// header when the refusal has a code (with Retry-After while draining), then
+// the body in profile's format. The strict create keeps its historical
+// bodies: plain text for draining and unavailable state, JSON otherwise.
+func (s *Service) writeRefusal(w http.ResponseWriter, profile Profile, ref *refusal) {
+	if ref.code != "" {
+		w.Header().Set("X-Sandboxd-Refusal", ref.code)
+	}
+	if ref.code == refusalDraining {
+		w.Header().Set("Retry-After", drainRetryAfter)
+	}
+	if profile != ProfileE2B && ref.code != refusalDraining && ref.code != refusalStateUnavailable {
+		apiError(w, ref.status, ref.message)
+		return
+	}
+	s.fail(w, profile, ref.status, ref.message)
+}
+
+// stateUnavailable is the 503 of a create or resume whose state could not
+// be read or written.
+var stateUnavailable = &refusal{status: http.StatusServiceUnavailable, message: "sandbox state unavailable", code: refusalStateUnavailable}
+
+// Drain makes the service refuse every new sandbox (create, and resume of a
+// paused one) with errDraining until the process exits, so an operator can
+// wait for live VMs to reach zero and restart without racing a create.
+// Everything else keeps working. It is idempotent.
+func (s *Service) Drain() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.draining {
+		s.draining = true
+		log.Print("draining: refusing new sandboxes")
+	}
+}
 
 var errNoWorker = errors.New("no compatible worker is online")
 
@@ -507,12 +560,12 @@ func (s *Service) admit(ctx context.Context, row *store.Row, place placement) (*
 	if len(candidates) == 0 {
 		if place.localOnly() {
 			if local := s.localMember; local != nil && local.online && local.lease != 0 {
-				return nil, vm.Spec{}, &refusal{http.StatusConflict, place.localOnlyWhat() + " runs only on the gateway's local worker, which does not serve template " + row.TemplateID}
+				return nil, vm.Spec{}, &refusal{status: http.StatusConflict, message: place.localOnlyWhat() + " runs only on the gateway's local worker, which does not serve template " + row.TemplateID}
 			}
-			return nil, vm.Spec{}, &refusal{http.StatusServiceUnavailable, place.localOnlyWhat() + " runs only on the gateway's local worker, which is unavailable"}
+			return nil, vm.Spec{}, &refusal{status: http.StatusServiceUnavailable, message: place.localOnlyWhat() + " runs only on the gateway's local worker, which is unavailable"}
 		}
 		if !known && mismatch != "" {
-			return nil, vm.Spec{}, &refusal{http.StatusBadRequest, "no worker can run template " + row.TemplateID + "; " + mismatch}
+			return nil, vm.Spec{}, &refusal{status: http.StatusBadRequest, message: "no worker can run template " + row.TemplateID + "; " + mismatch}
 		}
 		return nil, vm.Spec{}, errNoWorker
 	}
@@ -533,7 +586,7 @@ func (s *Service) admit(ctx context.Context, row *store.Row, place placement) (*
 		case errors.Is(err, store.ErrCapacity):
 			continue
 		case errors.Is(err, store.ErrStale):
-			return nil, vm.Spec{}, &refusal{http.StatusConflict, "sandbox owner conflict: stale or duplicate job attempt"}
+			return nil, vm.Spec{}, &refusal{status: http.StatusConflict, message: "sandbox owner conflict: stale or duplicate job attempt"}
 		case err != nil:
 			return nil, vm.Spec{}, err
 		}
@@ -541,7 +594,7 @@ func (s *Service) admit(ctx context.Context, row *store.Row, place placement) (*
 		return c.m, vm.Spec{ID: row.ID, Image: row.Image, Network: slot, CPUs: row.CPUs, MemoryMiB: row.MemoryMiB,
 			Envd: rowProfile(row.Profile) == ProfileE2B, Hardened: place.hardened, Volume: place.volume, Egress: place.egress}, nil
 	}
-	return nil, vm.Spec{}, &refusal{http.StatusConflict, "sandbox capacity exhausted: every compatible worker is full"}
+	return nil, vm.Spec{}, &refusal{status: http.StatusConflict, message: "sandbox capacity exhausted: every compatible worker is full"}
 }
 
 // templateCapacity counts, for a template with its own VM shape, only the
@@ -589,6 +642,8 @@ type hostMemory struct {
 }
 
 type capacityReport struct {
+	// Draining is set once Drain ran: every create and resume is refused.
+	Draining   bool               `json:"draining"`
 	TotalSlots int                `json:"totalSlots"`
 	UsedSlots  int                `json:"usedSlots"`
 	FreeSlots  int                `json:"freeSlots"`
@@ -631,7 +686,7 @@ func (s *Service) capacity(w http.ResponseWriter, r *http.Request) {
 			used[s.localMember.id] += used[id]
 		}
 	}
-	report := capacityReport{Templates: []templateCapacity{}, Workers: []workerCapacity{}}
+	report := capacityReport{Draining: s.draining, Templates: []templateCapacity{}, Workers: []workerCapacity{}}
 	for _, m := range s.workers {
 		entry := workerCapacity{WorkerID: m.id, Arch: m.decl.Arch, Driver: m.decl.Driver, Templates: []string{},
 			RefusedTemplates: map[string]string{}, Enrolled: true, Online: m.online, Lease: m.lease, MaxVMs: m.decl.MaxVMs,
