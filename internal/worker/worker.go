@@ -165,10 +165,6 @@ type Member interface {
 	// Console returns an envd guest's kept console output (vm.ConsoleReader);
 	// it fails with vm.ErrNoConsole when the worker keeps none for the VM.
 	vm.ConsoleReader
-	// Attach re-attaches to a tagged command (vm.Attacher); a member that
-	// cannot keep tagged commands fails with vm.ErrAttachUnsupported, and
-	// refuses a tagged Run the same way.
-	vm.Attacher
 }
 
 type local struct {
@@ -219,6 +215,9 @@ func (l *local) DialTunnel(ctx context.Context, id string, port int) (net.Conn, 
 	return dialer.DialTunnel(ctx, id, port)
 }
 
+// Attachable and Attach make a local member a vm.Attacher whatever its
+// driver; a driver that keeps no tagged commands fails with
+// vm.ErrAttachUnsupported.
 func (l *local) Attachable(ctx context.Context, id string) error {
 	attacher, ok := l.Driver.(vm.Attacher)
 	if !ok {

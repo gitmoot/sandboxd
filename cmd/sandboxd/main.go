@@ -409,11 +409,7 @@ func run(ctx context.Context, args []string) (runErr error) {
 		// A stream still open after the grace period (a long exec, a port
 		// stream) is cut, a process stream detached first; that is still a
 		// clean exit, which -fc-keep-guests needs to keep its guests.
-		cut, err := envd.Shutdown(server, guest, 15*time.Second)
-		if cut {
-			log.Printf("closed connections still open after 15 s")
-		}
-		return err
+		return envd.Shutdown(server, guest, 15*time.Second)
 	}
 }
 

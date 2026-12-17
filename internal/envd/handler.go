@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"os"
@@ -119,22 +120,27 @@ func (h *Handler) track() (<-chan struct{}, bool) {
 // Shutdown stops server as the daemon's clean exit does: open requests get
 // grace to finish, so a process that ends within it still delivers its end
 // event; then guest (nil when the server has none) detaches the process
-// streams still open, and server closes every connection left. It reports
-// whether connections were still open after grace, and server.Close's
+// streams still open (waiting up to DetachWait for them to end), and server
+// closes every connection left, which it logs. It returns server.Close's
 // error.
-func Shutdown(server *http.Server, guest *Handler, grace time.Duration) (bool, error) {
+func Shutdown(server *http.Server, guest *Handler, grace time.Duration) error {
 	ctx, cancel := context.WithTimeout(context.Background(), grace)
 	defer cancel()
 	if server.Shutdown(ctx) == nil {
-		return false, nil
+		return nil
 	}
 	if guest != nil {
-		detachCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		detachCtx, cancel := context.WithTimeout(context.Background(), DetachWait)
 		guest.Detach(detachCtx)
 		cancel()
 	}
-	return true, server.Close()
+	log.Printf("closing connections still open after %s", grace)
+	return server.Close()
 }
+
+// DetachWait bounds how long Shutdown waits for the process streams it
+// detached to end before closing their connections.
+const DetachWait = 5 * time.Second
 
 // Routes serves the guest data-plane paths with guest and every other path
 // with api, so every sandboxd binary splits its single listener the same way.
@@ -479,18 +485,19 @@ func (h *Handler) stream(r *http.Request, id, token string, stream *eventWriter,
 		}
 	}
 	code, err := run(ctx, &outputWriter{stream: stream, kind: "stdout"}, &outputWriter{stream: stream, kind: "stderr"}, onStart)
+	// A refusal reached the guest, which kept its commands as they were,
+	// even if the caller went away meanwhile or its output could no longer
+	// be written (a replaced stream's client is often gone).
+	for _, refusal := range refusals {
+		if errors.Is(err, refusal.err) {
+			_ = stream.errorFrame(refusal.code, refusal.message)
+			return
+		}
+	}
 	stream.outputMu.Lock()
 	outputErr := stream.outputErr
 	stream.outputMu.Unlock()
 	if err != nil && outputErr == nil {
-		// A refusal reached the guest, which kept its commands as they
-		// were, even if the caller went away meanwhile.
-		for _, refusal := range refusals {
-			if errors.Is(err, refusal.err) {
-				_ = stream.errorFrame(refusal.code, refusal.message)
-				return
-			}
-		}
 		if r.Context().Err() == nil && errors.Is(context.Cause(ctx), guestagent.ErrDetached) {
 			message := "sandboxd is shutting down; sandbox kept"
 			if tag != "" {

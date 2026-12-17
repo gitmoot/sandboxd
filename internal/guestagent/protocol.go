@@ -147,6 +147,18 @@ var reasons = map[string]error{
 // Exec and Attach then close the connection without FrameCancel.
 var ErrDetached = errors.New("host detached from the guest command")
 
+// TaggedRefusal reports whether err is one of the typed errors of tagged
+// commands above: the guest refused or ended the stream and kept its
+// commands as they were, whether or not the caller went away meanwhile.
+func TaggedRefusal(err error) bool {
+	for _, known := range reasons {
+		if errors.Is(err, known) {
+			return true
+		}
+	}
+	return false
+}
+
 func reasonErr(result Result) error {
 	if err, ok := reasons[result.Reason]; ok {
 		return fmt.Errorf("%w: %s", err, result.Error)

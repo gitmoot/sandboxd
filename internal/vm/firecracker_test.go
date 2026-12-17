@@ -1158,6 +1158,117 @@ func TestFirecrackerTaggedRunDetachesAndAttaches(t *testing.T) {
 	}
 }
 
+// detachedTaggedCommand starts tagged command job-1 (sleep 30) in VM
+// fcTestID and detaches from it, leaving it running for Attach.
+func detachedTaggedCommand(t *testing.T, d *FirecrackerDriver) {
+	t.Helper()
+	ctx, detach := context.WithCancelCause(context.Background())
+	defer detach(nil)
+	_, err := d.Run(ctx, fcTestID, Command{Tag: "job-1", Args: []string{"sleep", "30"}, OnStart: func(int) {
+		detach(guestagent.ErrDetached)
+	}}, io.Discard, io.Discard)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("detached run: %v", err)
+	}
+}
+
+// A re-attached stream is watched as Run is: losing the host firewall
+// destroys the VM and cuts the stream.
+func TestFirecrackerAttachDestroysGuestWhenFirewallLost(t *testing.T) {
+	d, host, cfg := newTestFirecracker(t)
+	ctx := context.Background()
+	if _, err := d.Create(ctx, Spec{ID: fcTestID, Image: cfg.Images[0], Network: "sbx0", CPUs: 1, MemoryMiB: 512}); err != nil {
+		t.Fatal(err)
+	}
+	detachedTaggedCommand(t, d)
+	_, err := d.Attach(ctx, fcTestID, Attachment{Tag: "job-1", OnStart: func(int) {
+		go func() {
+			time.Sleep(200 * time.Millisecond)
+			_ = host.RemoveFirewall(ctx)
+		}()
+	}}, io.Discard, io.Discard)
+	if err == nil || !strings.Contains(err.Error(), "firewall lost") {
+		t.Fatalf("err = %v", err)
+	}
+	host.mu.Lock()
+	_, alive := host.cgroups[fcTestID]
+	host.mu.Unlock()
+	if alive {
+		t.Fatal("guest survived firewall loss")
+	}
+}
+
+// endingCtx reports ended once end is set, without closing Done: a request
+// that ended while its stream's agent result (here ErrReplaced) was already
+// on its way, before the stream observed the end.
+type endingCtx struct {
+	context.Context
+	end atomic.Bool
+}
+
+func (c *endingCtx) Err() error {
+	if c.end.Load() {
+		return context.Canceled
+	}
+	return c.Context.Err()
+}
+
+// replacedOldStream starts an old stream through start (with an endingCtx
+// and an OnStart), ends its context once it started, attaches a newer stream
+// to tag job-1 and returns the old stream's error.
+func replacedOldStream(t *testing.T, d *FirecrackerDriver, start func(ctx context.Context, onStart func(int)) error) error {
+	t.Helper()
+	old := &endingCtx{Context: context.Background()}
+	started := make(chan struct{})
+	ended := make(chan error, 1)
+	go func() { ended <- start(old, func(int) { close(started) }) }()
+	<-started
+	old.end.Store(true)
+	newer, cancel := context.WithCancelCause(context.Background())
+	newerDone := make(chan struct{})
+	go func() {
+		defer close(newerDone)
+		_, _ = d.Attach(newer, fcTestID, Attachment{Tag: "job-1"}, io.Discard, io.Discard)
+	}()
+	defer func() {
+		cancel(guestagent.ErrDetached)
+		<-newerDone
+	}()
+	select {
+	case err := <-ended:
+		return err
+	case <-time.After(10 * time.Second):
+		t.Fatal("old stream not replaced")
+		return nil
+	}
+}
+
+// A stream replaced by a newer Attach ends with ErrReplaced even when its
+// own request ended meanwhile: a caller must not take it for a cancelled
+// stream (which aborts the sandbox the newer stream is using). The same
+// holds for an attached stream and for the tagged Run that started the
+// command.
+func TestFirecrackerReplacedStreamWinsOverEndedContext(t *testing.T) {
+	d, _, cfg := newTestFirecracker(t)
+	if _, err := d.Create(context.Background(), Spec{ID: fcTestID, Image: cfg.Images[0], Network: "sbx0", CPUs: 1, MemoryMiB: 512}); err != nil {
+		t.Fatal(err)
+	}
+	err := replacedOldStream(t, d, func(ctx context.Context, onStart func(int)) error {
+		_, err := d.Run(ctx, fcTestID, Command{Tag: "job-1", Args: []string{"sleep", "30"}, OnStart: onStart}, io.Discard, io.Discard)
+		return err
+	})
+	if !errors.Is(err, guestagent.ErrReplaced) {
+		t.Fatalf("replaced run: %v", err)
+	}
+	err = replacedOldStream(t, d, func(ctx context.Context, onStart func(int)) error {
+		_, err := d.Attach(ctx, fcTestID, Attachment{Tag: "job-1", OnStart: onStart}, io.Discard, io.Discard)
+		return err
+	})
+	if !errors.Is(err, guestagent.ErrReplaced) {
+		t.Fatalf("replaced attach: %v", err)
+	}
+}
+
 // A VM's agent features do not change while it lives: the driver asks for
 // FeatureAttach once, not with a dial and ping before every tagged Run or
 // Attach.

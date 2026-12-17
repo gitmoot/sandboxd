@@ -976,23 +976,37 @@ func (g *Guests) Run(ctx context.Context, id string, command vm.Command, stdout,
 	return code, g.classify(m, err)
 }
 
+// attacher returns the member owning the sandbox and its vm.Attacher; a
+// member that is none (an enrolled worker) keeps no tagged commands.
+func (g *Guests) attacher(ctx context.Context, id string) (*member, vm.Attacher, error) {
+	m, err := g.owner(ctx, id)
+	if err != nil {
+		return nil, nil, err
+	}
+	attacher, ok := m.api.(vm.Attacher)
+	if !ok {
+		return nil, nil, fmt.Errorf("worker %s: %w", m.id, vm.ErrAttachUnsupported)
+	}
+	return m, attacher, nil
+}
+
 // Attachable reports whether the worker owning the sandbox keeps its
 // tagged commands (vm.Attacher).
 func (g *Guests) Attachable(ctx context.Context, id string) error {
-	m, err := g.owner(ctx, id)
+	m, attacher, err := g.attacher(ctx, id)
 	if err != nil {
 		return err
 	}
-	return g.classify(m, m.api.Attachable(ctx, id))
+	return g.classify(m, attacher.Attachable(ctx, id))
 }
 
 // Attach re-attaches to a tagged command (vm.Attacher) on the worker owning
 // the sandbox.
 func (g *Guests) Attach(ctx context.Context, id string, attachment vm.Attachment, stdout, stderr io.Writer) (int, error) {
-	m, err := g.owner(ctx, id)
+	m, attacher, err := g.attacher(ctx, id)
 	if err != nil {
 		return -1, err
 	}
-	code, err := m.api.Attach(ctx, id, attachment, stdout, stderr)
+	code, err := attacher.Attach(ctx, id, attachment, stdout, stderr)
 	return code, g.classify(m, err)
 }

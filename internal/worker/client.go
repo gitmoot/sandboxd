@@ -342,24 +342,9 @@ func (c *Client) Run(ctx context.Context, id string, cmd vm.Command, stdout, std
 
 // errRemoteAttach refuses tagged commands on an enrolled worker: the worker
 // API carries no tag, attach or detach, and a worker would cancel the
-// command as soon as the gateway's stream to it dropped.
+// command as soon as the gateway's stream to it dropped. A Client is no
+// vm.Attacher for the same reason.
 var errRemoteAttach = fmt.Errorf("%w: enrolled workers do not keep tagged commands", vm.ErrAttachUnsupported)
-
-// Attachable always fails: see errRemoteAttach.
-func (c *Client) Attachable(_ context.Context, id string) error {
-	if err := c.checkVM(id); err != nil {
-		return err
-	}
-	return fmt.Errorf("worker %s: %w", c.id, errRemoteAttach)
-}
-
-// Attach always fails: see errRemoteAttach.
-func (c *Client) Attach(_ context.Context, id string, _ vm.Attachment, _, _ io.Writer) (int, error) {
-	if err := c.checkVM(id); err != nil {
-		return 0, err
-	}
-	return 0, fmt.Errorf("worker %s: %w", c.id, errRemoteAttach)
-}
 
 func endOfStream(reader *bufio.Reader) error {
 	if _, err := reader.ReadByte(); err != io.EOF {

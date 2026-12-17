@@ -367,6 +367,25 @@ func catGuest(t *testing.T, s *Service, id, path string) (string, error) {
 	return stdout.String(), nil
 }
 
+// An enrolled worker keeps no tagged commands: Connect to a sandbox on it
+// is answered as unsupported (501), not as a failed guest that aborts it.
+func TestEnrolledWorkerKeepsNoTaggedCommands(t *testing.T) {
+	a := newFakeWorker(t, "worker-a", "arm64", arm64Templates, 1)
+	s := openGateway(t, filepath.Join(t.TempDir(), "ledger.sqlite"), a)
+	got := request(t, s, http.MethodPost, "/sandboxes", createFor("review-arm64", "job-1", 1))
+	var c created
+	if got.Code != http.StatusCreated || json.Unmarshal(got.Body.Bytes(), &c) != nil {
+		t.Fatalf("create: %d %s", got.Code, got.Body.String())
+	}
+	ctx := context.Background()
+	if err := s.Guests().Attachable(ctx, c.ID); !errors.Is(err, vm.ErrAttachUnsupported) {
+		t.Fatalf("attachable: %v", err)
+	}
+	if _, err := s.Guests().Attach(ctx, c.ID, vm.Attachment{Tag: "job-1"}, io.Discard, io.Discard); !errors.Is(err, vm.ErrAttachUnsupported) {
+		t.Fatalf("attach: %v", err)
+	}
+}
+
 func TestConcurrentCreatesSpreadAcrossWorkersWithoutCrossVisibility(t *testing.T) {
 	a := newFakeWorker(t, "worker-a", "arm64", arm64Templates, 2)
 	b := newFakeWorker(t, "worker-b", "arm64", arm64Templates, 2)
