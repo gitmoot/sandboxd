@@ -325,7 +325,7 @@ func run(ctx context.Context, args []string) (runErr error) {
 				}
 			}
 		}()
-		guest := &envd.Handler{Driver: service.Guests(), Authorizer: service, Domain: *domain, GatewayHost: *gatewayHost}
+		guest := &envd.Handler{Driver: service.Guests(), Authorizer: service, Domain: *domain, GatewayHost: *gatewayHost, Closing: ctx.Done()}
 		handler = envd.Routes(guest, portProxy(service, *domain, *gatewayHost, *portHosts, *portStreams), service.Handler())
 	}
 	listener, err := net.Listen("tcp", *listen)

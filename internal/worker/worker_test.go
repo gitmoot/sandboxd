@@ -353,6 +353,28 @@ func TestClientRefusesHardenedSpec(t *testing.T) {
 	}
 }
 
+// The worker API carries no tag: an enrolled worker would run a tagged
+// command untagged and cancel it with the gateway's stream, so the client
+// refuses it without sending anything.
+func TestClientRefusesTaggedCommands(t *testing.T) {
+	fake := newFake()
+	_, ts := serve(t, fake)
+	ctx := context.Background()
+	client := enrolled(t, ts.URL, 1)
+	if _, err := client.Create(ctx, spec(vmA)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := client.Run(ctx, vmA, vm.Command{Args: []string{"true"}, Tag: "job-1", OnStart: func(int) {}}, io.Discard, io.Discard); !errors.Is(err, vm.ErrAttachUnsupported) {
+		t.Fatalf("tagged run: %v", err)
+	}
+	if _, err := client.Attach(ctx, vmA, vm.Attachment{Tag: "job-1"}, io.Discard, io.Discard); !errors.Is(err, vm.ErrAttachUnsupported) {
+		t.Fatalf("attach: %v", err)
+	}
+	if calls, _, _ := fake.count(); len(fake.ran) != 0 {
+		t.Fatalf("driver ran %d commands (%d calls)", len(fake.ran), calls)
+	}
+}
+
 func TestUsageWithoutMeter(t *testing.T) {
 	_, ts := serve(t, plainDriver{newFake()})
 	client := enrolled(t, ts.URL, 1)

@@ -561,6 +561,7 @@ func (h *fakeFCHost) StartVMM(_ context.Context, _ string, args []string, consol
 		if !h.noRestore {
 			features = append(features, guestagent.FeatureRestore)
 		}
+		features = append(features, guestagent.FeatureAttach)
 	}
 	return h.bootGuest(id, chroot, features, "")
 }
@@ -1116,6 +1117,65 @@ func TestFirecrackerRunDestroysGuestWhenFirewallLost(t *testing.T) {
 	host.mu.Unlock()
 	if alive {
 		t.Fatal("guest survived firewall loss")
+	}
+}
+
+// A tagged command keeps running when its Run is detached; Attach streams
+// the rest of it from the caller's offsets.
+func TestFirecrackerTaggedRunDetachesAndAttaches(t *testing.T) {
+	d, _, cfg := newTestFirecracker(t)
+	if _, err := d.Create(context.Background(), Spec{ID: fcTestID, Image: cfg.Images[0], Network: "sbx0", CPUs: 1, MemoryMiB: 512}); err != nil {
+		t.Fatal(err)
+	}
+	gate := filepath.Join(t.TempDir(), "go")
+	ctx, detach := context.WithCancelCause(context.Background())
+	defer detach(nil)
+	started := make(chan int, 1)
+	_, err := d.Run(ctx, fcTestID, Command{Tag: "job-1", Args: []string{"sh", "-c", `echo one; while [ ! -e ` + gate + ` ]; do sleep 0.01; done; echo two; exit 4`}, OnStart: func(id int) {
+		started <- id
+	}}, writerFunc(func(p []byte) (int, error) {
+		if string(p) == "one\n" {
+			detach(ErrDetached)
+		}
+		return len(p), nil
+	}), io.Discard)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("detached run: %v", err)
+	}
+	if err := os.WriteFile(gate, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var stdout bytes.Buffer
+	attached := 0
+	code, err := d.Attach(context.Background(), fcTestID, Attachment{Tag: "job-1", StdoutOffset: 4, OnStart: func(id int) { attached = id }}, &stdout, io.Discard)
+	if err != nil || code != 4 || stdout.String() != "two\n" || attached != <-started {
+		t.Fatalf("attach: code=%d err=%v stdout=%q attached=%d", code, err, stdout.String(), attached)
+	}
+	if _, err := d.Attach(context.Background(), fcTestID, Attachment{Tag: "other"}, io.Discard, io.Discard); !errors.Is(err, ErrUnknownTag) {
+		t.Fatalf("unknown tag: %v", err)
+	}
+}
+
+type writerFunc func([]byte) (int, error)
+
+func (f writerFunc) Write(p []byte) (int, error) { return f(p) }
+
+// An agent predating FeatureAttach would run a tagged command untagged:
+// both a tagged Run and Attach are refused instead.
+func TestFirecrackerTaggedRunNeedsAttachFeature(t *testing.T) {
+	d, host, cfg := newTestFirecracker(t)
+	host.oldAgent = true
+	if _, err := d.Create(context.Background(), Spec{ID: fcTestID, Image: cfg.Images[0], Network: "sbx0", CPUs: 1, MemoryMiB: 512}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.Run(context.Background(), fcTestID, Command{Tag: "job-1", Args: []string{"true"}}, io.Discard, io.Discard); !errors.Is(err, ErrAttachUnsupported) {
+		t.Fatalf("tagged run on an old agent: %v", err)
+	}
+	if _, err := d.Attach(context.Background(), fcTestID, Attachment{Tag: "job-1"}, io.Discard, io.Discard); !errors.Is(err, ErrAttachUnsupported) {
+		t.Fatalf("attach on an old agent: %v", err)
+	}
+	if code, err := d.Run(context.Background(), fcTestID, Command{Args: []string{"true"}}, io.Discard, io.Discard); err != nil || code != 0 {
+		t.Fatalf("untagged run on an old agent: %d %v", code, err)
 	}
 }
 

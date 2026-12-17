@@ -207,7 +207,8 @@ without the per-second firewall check. A restart still ends what lives
 only in the daemon process:
 
 - Open connections through the gateway: envd and guest-port streams, a
-  strict `Run` (the guest agent then kills that command's process group)
+  untagged strict `Run` (the guest agent then kills that command's process group;
+  a tagged one keeps running, see [Re-attachable processes](#re-attachable-processes))
   and tunnel streams. Streams still open 15 s after the signal are cut.
 - Tunnel leases ([memory-only](compatibility.md#raw-guest-tcp-tunnels)): mint new ones.
 - The guest console that the logs API serves: adopted VMs answer `501`
@@ -219,6 +220,20 @@ only in the daemon process:
 Keep the same `-fc-root`, `-fc-uid-base`, `-max-vms` and template images
 across the restart: a VM whose slot, UIDs or image no longer match is
 destroyed on the next start.
+
+### Re-attachable processes
+
+A tagged `gitmoot-strict` process ([API](compatibility.md#re-attaching-a-strict-process))
+lives in the guest agent, not in the daemon: the agent keeps its output
+(newest 16 MiB per stream) and exit status in guest memory and runs it
+whatever happens to the vsock connection. Closing that connection only
+detaches a tagged process; the daemon cancels one explicitly, with an
+in-band cancel frame, when the client cancels its stream. A daemon
+restart with `-fc-keep-guests` therefore keeps both the VM and its tagged processes, and the
+client re-attaches through `process.Process/Connect`. Untagged processes
+are still killed when their connection closes. The feature needs the
+guest agent of this release (`attach` feature); an image built before it
+refuses tagged processes, so rebuild the images to use it.
 
 ## Volumes
 

@@ -153,7 +153,7 @@ func run(ctx context.Context, args []string) (runErr error) {
 		return err
 	}
 	defer service.Close()
-	guest := &envd.Handler{Driver: service.Guests(), Authorizer: service, Domain: *domain, GatewayHost: *gatewayHost}
+	guest := &envd.Handler{Driver: service.Guests(), Authorizer: service, Domain: *domain, GatewayHost: *gatewayHost, Closing: ctx.Done()}
 	listener, err := net.Listen("tcp", *listen)
 	if err != nil {
 		return err

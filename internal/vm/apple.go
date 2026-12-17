@@ -643,6 +643,9 @@ func (d *AppleDriver) Run(ctx context.Context, id string, command Command, stdou
 	if !found || item.Status.State != "running" {
 		return 0, fmt.Errorf("container %q is not running", id)
 	}
+	if command.Tag != "" {
+		return 0, ErrAttachUnsupported
+	}
 	if len(command.Args) == 0 || command.Args[0] == "" {
 		return 0, fmt.Errorf("empty guest command")
 	}

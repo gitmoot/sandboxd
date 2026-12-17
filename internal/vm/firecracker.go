@@ -1435,8 +1435,16 @@ func (d *FirecrackerDriver) Run(ctx context.Context, id string, command Command,
 			return 0, fmt.Errorf("unsafe guest environment variable %q", key)
 		}
 	}
+	if command.Tag != "" && !guestagent.ValidTag(command.Tag) {
+		return 0, fmt.Errorf("invalid guest command tag %q", command.Tag)
+	}
 	if err := d.running(id); err != nil {
 		return 0, err
+	}
+	if command.Tag != "" {
+		if err := d.requireAttach(ctx, id); err != nil {
+			return 0, err
+		}
 	}
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -1450,7 +1458,7 @@ func (d *FirecrackerDriver) Run(ctx context.Context, id string, command Command,
 		failed <- err
 		cancel()
 	})
-	code, err := guestagent.Exec(runCtx, conn, guestagent.Request{Args: command.Args, Dir: command.Dir, Env: command.Env}, stdout, stderr, command.OnStart)
+	code, err := guestagent.Exec(runCtx, conn, guestagent.Request{Args: command.Args, Dir: command.Dir, Env: command.Env, Tag: command.Tag}, stdout, stderr, command.OnStart)
 	unwatch()
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		return 0, ctxErr
@@ -1464,6 +1472,51 @@ func (d *FirecrackerDriver) Run(ctx context.Context, id string, command Command,
 		return 0, err
 	}
 	return code, nil
+}
+
+// requireAttach confirms VM id's guest agent keeps tagged commands: an older
+// agent ignores a tag and would run the command untagged.
+func (d *FirecrackerDriver) requireAttach(ctx context.Context, id string) error {
+	conn, err := d.dialAgent(ctx, id)
+	if err != nil {
+		return err
+	}
+	features, err := guestagent.Ping(ctx, conn)
+	_ = conn.Close()
+	if err != nil {
+		return err
+	}
+	if !slices.Contains(features, guestagent.FeatureAttach) {
+		return ErrAttachUnsupported
+	}
+	return nil
+}
+
+// Attach re-attaches to a tagged command of VM id (Attacher). Cancelling
+// ctx cancels the command unless its cause is ErrDetached.
+func (d *FirecrackerDriver) Attach(ctx context.Context, id string, attachment Attachment, stdout, stderr io.Writer) (int, error) {
+	if !guestagent.ValidTag(attachment.Tag) {
+		return 0, fmt.Errorf("invalid guest command tag %q", attachment.Tag)
+	}
+	if attachment.StdoutOffset < 0 || attachment.StderrOffset < 0 {
+		return 0, errors.New("negative guest output offset")
+	}
+	if err := d.running(id); err != nil {
+		return 0, err
+	}
+	if err := d.requireAttach(ctx, id); err != nil {
+		return 0, err
+	}
+	conn, err := d.dialAgent(ctx, id)
+	if err != nil {
+		return 0, err
+	}
+	defer conn.Close()
+	code, err := guestagent.Attach(ctx, conn, attachment.Tag, attachment.StdoutOffset, attachment.StderrOffset, stdout, stderr, attachment.OnStart)
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return 0, ctxErr
+	}
+	return code, err
 }
 
 // Usage samples the VMM cgroup twice: CPU from usage_usec, memory against

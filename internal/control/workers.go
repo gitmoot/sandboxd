@@ -975,3 +975,14 @@ func (g *Guests) Run(ctx context.Context, id string, command vm.Command, stdout,
 	code, err := m.api.Run(ctx, id, command, stdout, stderr)
 	return code, g.classify(m, err)
 }
+
+// Attach re-attaches to a tagged command (vm.Attacher) on the worker owning
+// the sandbox.
+func (g *Guests) Attach(ctx context.Context, id string, attachment vm.Attachment, stdout, stderr io.Writer) (int, error) {
+	m, err := g.owner(ctx, id)
+	if err != nil {
+		return -1, err
+	}
+	code, err := m.api.Attach(ctx, id, attachment, stdout, stderr)
+	return code, g.classify(m, err)
+}
