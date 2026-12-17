@@ -370,6 +370,10 @@ func TestClientRefusesTaggedCommands(t *testing.T) {
 	if _, err := client.Attach(ctx, vmA, vm.Attachment{Tag: "job-1"}, io.Discard, io.Discard); !errors.Is(err, vm.ErrAttachUnsupported) {
 		t.Fatalf("attach: %v", err)
 	}
+	// Connect asks first so it can answer 501 instead of a stream.
+	if err := client.Attachable(ctx, vmA); !errors.Is(err, vm.ErrAttachUnsupported) {
+		t.Fatalf("attachable: %v", err)
+	}
 	if calls, _, _ := fake.count(); len(fake.ran) != 0 {
 		t.Fatalf("driver ran %d commands (%d calls)", len(fake.ran), calls)
 	}

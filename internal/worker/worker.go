@@ -219,6 +219,14 @@ func (l *local) DialTunnel(ctx context.Context, id string, port int) (net.Conn, 
 	return dialer.DialTunnel(ctx, id, port)
 }
 
+func (l *local) Attachable(ctx context.Context, id string) error {
+	attacher, ok := l.Driver.(vm.Attacher)
+	if !ok {
+		return vm.ErrAttachUnsupported
+	}
+	return attacher.Attachable(ctx, id)
+}
+
 func (l *local) Attach(ctx context.Context, id string, attachment vm.Attachment, stdout, stderr io.Writer) (int, error) {
 	attacher, ok := l.Driver.(vm.Attacher)
 	if !ok {

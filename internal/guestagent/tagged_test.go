@@ -126,10 +126,10 @@ func TestTaggedCancelKillsProcessGroup(t *testing.T) {
 // delivered its record is freed after the grace period, and not before.
 func TestTaggedRecordKeptUntilDeliveredThenGrace(t *testing.T) {
 	s := testServer(t)
-	s.TagGrace = 100 * time.Millisecond
+	s.tagGrace = 100 * time.Millisecond
 	detachedExec(t, s, Request{Tag: "t", Args: []string{"sh", "-c", `printf abc; sleep 0.2; printf def; printf XYZ >&2; exit 2`}}, "abc")
 	// Undelivered: kept well past the grace period.
-	time.Sleep(4 * s.TagGrace)
+	time.Sleep(4 * s.tagGrace)
 	var stdout, stderr bytes.Buffer
 	code, err := Attach(context.Background(), connect(t, s), "t", 2, 1, &stdout, &stderr, nil)
 	if err != nil || code != 2 || stdout.String() != "cdef" || stderr.String() != "YZ" {
@@ -156,7 +156,7 @@ func TestTaggedRecordKeptUntilDeliveredThenGrace(t *testing.T) {
 // ErrOutputDropped, an offset past the end ErrOffsetBeyondEnd.
 func TestTaggedRecordDropsOldestOutput(t *testing.T) {
 	s := testServer(t)
-	s.TagOutputBytes = 8
+	s.tagOutputBytes = 8
 	detachedExec(t, s, Request{Tag: "big", Args: []string{"sh", "-c", `echo; sleep 0.2; printf 0123456789abcdef`}}, "\n")
 	waitFor(t, "command did not finish", func() bool {
 		s.tagsMu.Lock()
@@ -181,7 +181,7 @@ func TestTaggedRecordDropsOldestOutput(t *testing.T) {
 // A host attached throughout gets every byte, however far beyond the limit.
 func TestTaggedAttachedHostGetsAllOutput(t *testing.T) {
 	s := testServer(t)
-	s.TagOutputBytes = 8
+	s.tagOutputBytes = 8
 	var stdout bytes.Buffer
 	code, err := Exec(context.Background(), connect(t, s), Request{Tag: "all", Args: []string{"sh", "-c", `printf 0123456789abcdef; printf ghijklmnopqrstuvwxyz`}}, &stdout, io.Discard, nil)
 	if err != nil || code != 0 || stdout.String() != "0123456789abcdefghijklmnopqrstuvwxyz" {
@@ -190,7 +190,8 @@ func TestTaggedAttachedHostGetsAllOutput(t *testing.T) {
 }
 
 // A running tag is refused; a second attach replaces the first, whose
-// stream ends without a result.
+// stream ends with ErrReplaced (not a bare EOF the host would take for a
+// failed guest) while the command keeps running.
 func TestTaggedTagInUseAndAttachReplaces(t *testing.T) {
 	s := testServer(t)
 	gate := filepath.Join(t.TempDir(), "go")
@@ -211,8 +212,8 @@ func TestTaggedTagInUseAndAttachReplaces(t *testing.T) {
 		_, err := Attach(context.Background(), connect(t, s), "dup", 3, 0, secondOut, io.Discard, nil)
 		second <- err
 	}()
-	if err := <-first; err == nil {
-		t.Fatal("replaced attach got a result")
+	if err := <-first; !errors.Is(err, ErrReplaced) {
+		t.Fatalf("replaced attach: %v", err)
 	}
 	if err := os.WriteFile(gate, nil, 0o600); err != nil {
 		t.Fatal(err)
@@ -222,6 +223,88 @@ func TestTaggedTagInUseAndAttachReplaces(t *testing.T) {
 	}
 	if got := secondOut.buf.String(); got != "bye\n" {
 		t.Fatalf("second attach stdout=%q", got)
+	}
+}
+
+// frameLog records the order of the frames an attach delivers, across both
+// streams.
+type frameLog struct {
+	mu     sync.Mutex
+	frames []byte
+	bytes  [2]bytes.Buffer
+}
+
+func (l *frameLog) writer(stream int) io.Writer {
+	return writerFunc(func(p []byte) (int, error) {
+		l.mu.Lock()
+		defer l.mu.Unlock()
+		l.frames = append(l.frames, byte(stream))
+		return l.bytes[stream].Write(p)
+	})
+}
+
+type writerFunc func([]byte) (int, error)
+
+func (f writerFunc) Write(p []byte) (int, error) { return f(p) }
+
+// Interleaved stdout and stderr writes each become a chunk. Recording them
+// while the oldest are dropped, and replaying them to an attach, must stay
+// linear in the chunks kept: a quadratic record took minutes here (and held
+// the command's writes behind the scan).
+func TestTaggedInterleavedOutputRecordsAndReplaysLinearly(t *testing.T) {
+	const (
+		pairs = 100_000
+		piece = 8
+		limit = 512 << 10 // 64k pieces kept per stream; the rest dropped
+	)
+	s := testServer(t)
+	s.tagOutputBytes = limit
+	rec, refused := s.register("interleaved")
+	if refused.Error != "" {
+		t.Fatal(refused.Error)
+	}
+	rec.id = 1
+	var want [2]bytes.Buffer
+	finished := make(chan error, 1)
+	frames := &frameLog{}
+	conn := connect(t, s)
+	go func() {
+		for i := range pairs {
+			for stream := range 2 {
+				p := fmt.Appendf(nil, "%c%07d", "oe"[stream], i)
+				want[stream].Write(p)
+				_, _ = recordWriter{rec, stream}.Write(p)
+			}
+		}
+		s.finish(rec, Result{Code: 3})
+		written := int64(pairs * piece)
+		code, err := Attach(context.Background(), conn, "interleaved", written-limit, written-limit, frames.writer(streamStdout), frames.writer(streamStderr), nil)
+		if err == nil && code != 3 {
+			err = fmt.Errorf("exit code %d", code)
+		}
+		finished <- err
+	}()
+	select {
+	case err := <-finished:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(60 * time.Second):
+		t.Fatal("recording and replaying interleaved output took over 60 s")
+	}
+	for stream := range 2 {
+		if got, kept := frames.bytes[stream].Bytes(), want[stream].Bytes()[want[stream].Len()-limit:]; !bytes.Equal(got, kept) {
+			t.Fatalf("%s replayed %d bytes, not the newest %d written", streamNames[stream], len(got), len(kept))
+		}
+	}
+	// Replayed in the order written: the streams alternate.
+	if len(frames.frames) != 2*limit/piece {
+		t.Fatalf("%d frames, want one per kept piece (%d)", len(frames.frames), 2*limit/piece)
+	}
+	for i, stream := range frames.frames {
+		if int(stream) != i%2 {
+			t.Fatalf("frame %d is %s: replay out of write order", i, streamNames[stream])
+		}
 	}
 }
 

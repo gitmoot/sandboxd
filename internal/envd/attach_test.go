@@ -4,13 +4,16 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/gitmoot/sandboxd/internal/guestagent"
 	"github.com/gitmoot/sandboxd/internal/vm"
 )
 
@@ -48,13 +51,23 @@ func streamEvents(t *testing.T, body []byte) ([]map[string]json.RawMessage, []by
 }
 
 // attachGuestFixture keeps one tagged command: Attach replays its output
-// from the offsets it was given, or fails with err.
+// from the offsets it was given, or fails with err; with replaced it first
+// replays, then ends as a newer attach would end it.
 type attachGuestFixture struct {
 	guestFixture
-	err  error
-	got  vm.Attachment
-	ran  vm.Command
-	runs int
+	err      error
+	replaced bool
+	got      vm.Attachment
+	ran      vm.Command
+	runs     int
+}
+
+// Attachable fails only as a guest without the attach feature does.
+func (g *attachGuestFixture) Attachable(context.Context, string) error {
+	if errors.Is(g.err, vm.ErrAttachUnsupported) {
+		return g.err
+	}
+	return nil
 }
 
 func (g *attachGuestFixture) Run(_ context.Context, _ string, command vm.Command, stdout, _ io.Writer) (int, error) {
@@ -78,7 +91,30 @@ func (g *attachGuestFixture) Attach(_ context.Context, id string, attachment vm.
 	attachment.OnStart(123)
 	_, _ = stdout.Write([]byte("0123456789")[attachment.StdoutOffset:])
 	_, _ = stderr.Write([]byte("abc")[attachment.StderrOffset:])
+	if g.replaced {
+		return 0, fmt.Errorf("guest: %w", guestagent.ErrReplaced)
+	}
 	return 5, nil
+}
+
+// A stream replaced by a newer Connect for its tag ends with "aborted"
+// after the output it delivered; the process and the sandbox are kept.
+func TestGuestConnectReplacedKeepsSandbox(t *testing.T) {
+	guest := &attachGuestFixture{replaced: true}
+	auth := abortRecorder{calls: make(chan string, 1)}
+	h := &Handler{Driver: guest, Authorizer: auth, GatewayHost: "mac.private.test"}
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, processRequest(context.Background(), "Connect", `{"process":{"tag":"job-1"}}`))
+	events, end := streamEvents(t, w.Body.Bytes())
+	var terminal struct {
+		Error struct{ Code string } `json:"error"`
+	}
+	if err := json.Unmarshal(end, &terminal); err != nil || terminal.Error.Code != "aborted" || len(events) != 3 || events[0]["start"] == nil || events[1]["data"] == nil {
+		t.Fatalf("events=%v end=%s", events, end)
+	}
+	if len(auth.calls) != 0 {
+		t.Fatal("a replaced stream aborted the sandbox")
+	}
 }
 
 func TestGuestConnectReattachesByTagFromOffsets(t *testing.T) {
@@ -147,11 +183,11 @@ func TestGuestTagRefusalsKeepSandbox(t *testing.T) {
 		err            error
 		code           string
 	}{
-		{"Connect", `{"process":{"tag":"gone"}}`, vm.ErrUnknownTag, "not_found"},
-		{"Connect", `{"process":{"tag":"job-1"},"stdoutOffset":1}`, vm.ErrOutputDropped, "out_of_range"},
-		{"Connect", `{"process":{"tag":"job-1"},"stdoutOffset":99}`, vm.ErrOffsetBeyondEnd, "out_of_range"},
-		{"Start", `{"process":{"cmd":"/bin/echo"},"tag":"job-1"}`, vm.ErrTagInUse, "already_exists"},
-		{"Start", `{"process":{"cmd":"/bin/echo"},"tag":"job-9"}`, vm.ErrTooManyTags, "resource_exhausted"},
+		{"Connect", `{"process":{"tag":"gone"}}`, guestagent.ErrUnknownTag, "not_found"},
+		{"Connect", `{"process":{"tag":"job-1"},"stdoutOffset":1}`, guestagent.ErrOutputDropped, "out_of_range"},
+		{"Connect", `{"process":{"tag":"job-1"},"stdoutOffset":99}`, guestagent.ErrOffsetBeyondEnd, "out_of_range"},
+		{"Start", `{"process":{"cmd":"/bin/echo"},"tag":"job-1"}`, guestagent.ErrTagInUse, "already_exists"},
+		{"Start", `{"process":{"cmd":"/bin/echo"},"tag":"job-9"}`, guestagent.ErrTooManyTags, "resource_exhausted"},
 		{"Start", `{"process":{"cmd":"/bin/echo"},"tag":"job-1"}`, vm.ErrAttachUnsupported, "unimplemented"},
 	} {
 		auth := abortRecorder{calls: make(chan string, 1)}
@@ -226,13 +262,12 @@ func (g *detachGuestFixture) Run(ctx context.Context, _ string, command vm.Comma
 	return 0, ctx.Err()
 }
 
-// Daemon shutdown (Closing) detaches a running stream: the command is not
-// cancelled, the stream ends without an end event, and the sandbox is kept.
-func TestClosingDetachesStreamAndKeepsSandbox(t *testing.T) {
+// Detach ends a running stream: the command is not cancelled, the stream
+// ends without an end event, and the sandbox is kept.
+func TestDetachEndsStreamAndKeepsSandbox(t *testing.T) {
 	guest := &detachGuestFixture{started: make(chan struct{})}
 	auth := abortRecorder{calls: make(chan string, 1)}
-	closing := make(chan struct{})
-	h := &Handler{Driver: guest, Authorizer: auth, GatewayHost: "mac.private.test", Closing: closing}
+	h := &Handler{Driver: guest, Authorizer: auth, GatewayHost: "mac.private.test"}
 	w := httptest.NewRecorder()
 	done := make(chan struct{})
 	go func() {
@@ -240,13 +275,15 @@ func TestClosingDetachesStreamAndKeepsSandbox(t *testing.T) {
 		close(done)
 	}()
 	<-guest.started
-	close(closing)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	h.Detach(ctx)
 	select {
 	case <-done:
-	case <-time.After(5 * time.Second):
-		t.Fatal("closing did not end the stream")
+	default:
+		t.Fatal("Detach returned before the stream ended")
 	}
-	if guest.cause != vm.ErrDetached {
+	if guest.cause != guestagent.ErrDetached {
 		t.Fatalf("run ended with cause %v, not a detach", guest.cause)
 	}
 	if len(auth.calls) != 0 {
@@ -255,5 +292,108 @@ func TestClosingDetachesStreamAndKeepsSandbox(t *testing.T) {
 	events, end := streamEvents(t, w.Body.Bytes())
 	if len(events) != 1 || events[0]["start"] == nil || !bytes.Contains(end, []byte(`"unavailable"`)) || !bytes.Contains(end, []byte("process.Process/Connect")) {
 		t.Fatalf("events=%v end=%s", events, end)
+	}
+	// A request after Detach gets the same answer without reaching the guest.
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, processRequest(context.Background(), "Start", `{"process":{"cmd":"/bin/sleep"}}`))
+	if events, end := streamEvents(t, w.Body.Bytes()); len(events) != 0 || !bytes.Contains(end, []byte(`"unavailable"`)) {
+		t.Fatalf("after detach: events=%v end=%s", events, end)
+	}
+}
+
+// shutdownGuestFixture: an untagged command runs until release (or its
+// context ends), a tagged one until its context ends.
+type shutdownGuestFixture struct {
+	guestFixture
+	started chan struct{}
+	release chan struct{}
+	causes  chan error
+}
+
+func (g *shutdownGuestFixture) Run(ctx context.Context, _ string, command vm.Command, _, _ io.Writer) (int, error) {
+	command.OnStart(123)
+	g.started <- struct{}{}
+	if command.Tag == "" {
+		select {
+		case <-g.release:
+			return 0, nil
+		case <-ctx.Done():
+		}
+	} else {
+		<-ctx.Done()
+	}
+	g.causes <- context.Cause(ctx)
+	return 0, ctx.Err()
+}
+
+// The daemon's clean exit drains first: a process ending within the grace
+// period still delivers its end event, and only streams still open after it
+// are detached (sandbox kept) before the connections are closed.
+func TestShutdownDrainsBeforeDetaching(t *testing.T) {
+	guest := &shutdownGuestFixture{started: make(chan struct{}, 2), release: make(chan struct{}), causes: make(chan error, 2)}
+	auth := abortRecorder{calls: make(chan string, 2)}
+	h := &Handler{Driver: guest, Authorizer: auth, GatewayHost: "mac.private.test"}
+	ts := httptest.NewServer(h)
+	defer ts.Close()
+	draining := make(chan struct{})
+	ts.Config.RegisterOnShutdown(func() { close(draining) })
+	bodies := make(chan string, 2)
+	call := func(payload string) {
+		req, err := http.NewRequest(http.MethodPost, ts.URL+"/process.Process/Start", bytes.NewReader(framed(0, []byte(payload))))
+		if err != nil {
+			panic(err)
+		}
+		req.Host = "mac.private.test"
+		for key, value := range processRequest(context.Background(), "Start", "").Header {
+			req.Header[key] = value
+		}
+		resp, err := ts.Client().Do(req)
+		if err != nil {
+			bodies <- payload + ": " + err.Error()
+			return
+		}
+		body, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		bodies <- string(body)
+	}
+	go call(`{"process":{"cmd":"/bin/true"}}`)
+	go call(`{"process":{"cmd":"/bin/sleep"},"tag":"job-1"}`)
+	<-guest.started
+	<-guest.started
+	type result struct {
+		cut bool
+		err error
+	}
+	shutdown := make(chan result, 1)
+	go func() {
+		cut, err := Shutdown(ts.Config, h, 300*time.Millisecond)
+		shutdown <- result{cut, err}
+	}()
+	<-draining
+	close(guest.release)
+	var untagged, tagged []byte
+	for range 2 {
+		body := <-bodies
+		events, end := streamEvents(t, []byte(body))
+		if string(events[0]["start"]) == `{"pid":123}` {
+			untagged = end
+			if len(events) != 2 || events[1]["end"] == nil {
+				t.Fatalf("untagged: events=%v end=%s", events, end)
+			}
+		} else {
+			tagged = end
+		}
+	}
+	if string(untagged) != "{}" || !strings.Contains(string(tagged), `"unavailable"`) {
+		t.Fatalf("untagged end=%s tagged end=%s", untagged, tagged)
+	}
+	if cause := <-guest.causes; cause != guestagent.ErrDetached {
+		t.Fatalf("tagged run ended with cause %v, not a detach", cause)
+	}
+	if r := <-shutdown; !r.cut || r.err != nil {
+		t.Fatalf("Shutdown = %v, %v", r.cut, r.err)
+	}
+	if len(auth.calls) != 0 {
+		t.Fatal("shutdown aborted a sandbox")
 	}
 }

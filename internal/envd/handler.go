@@ -16,6 +16,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/gitmoot/sandboxd/internal/guestagent"
 	"github.com/gitmoot/sandboxd/internal/vm"
 )
 
@@ -65,11 +66,74 @@ type Handler struct {
 	GatewayHost    string
 	MaxUploadBytes int64
 	MaxOutputBytes int64
-	// Closing, once closed, detaches every running process stream: each
-	// ends with an "unavailable" error, a tagged command keeps running for
-	// process.Process/Connect, and the sandbox is kept. The daemon closes
-	// it when it begins shutting down.
-	Closing <-chan struct{}
+
+	// detachMu guards detached and closing (closed by Detach); streams
+	// counts the process streams running.
+	detachMu sync.Mutex
+	detached bool
+	closing  chan struct{}
+	streams  sync.WaitGroup
+}
+
+// Detach ends every running process stream without cancelling its
+// process: each ends with an "unavailable" error, a tagged command keeps
+// running for process.Process/Connect (an untagged one is killed by its
+// guest once its connection closes), and the sandbox is kept. A later
+// process request is answered the same way. Detach returns once every
+// stream ended, or when ctx ends.
+func (h *Handler) Detach(ctx context.Context) {
+	h.detachMu.Lock()
+	if !h.detached {
+		h.detached = true
+		if h.closing != nil {
+			close(h.closing)
+		}
+	}
+	h.detachMu.Unlock()
+	ended := make(chan struct{})
+	go func() {
+		h.streams.Wait()
+		close(ended)
+	}()
+	select {
+	case <-ended:
+	case <-ctx.Done():
+	}
+}
+
+// track counts a new process stream and returns the channel Detach closes;
+// false once Detach ran.
+func (h *Handler) track() (<-chan struct{}, bool) {
+	h.detachMu.Lock()
+	defer h.detachMu.Unlock()
+	if h.detached {
+		return nil, false
+	}
+	if h.closing == nil {
+		h.closing = make(chan struct{})
+	}
+	h.streams.Add(1)
+	return h.closing, true
+}
+
+// Shutdown stops server as the daemon's clean exit does: open requests get
+// grace to finish, so a process that ends within it still delivers its end
+// event; then guest (nil when the server has none) detaches the process
+// streams still open, and server closes every connection left. It reports
+// whether connections were still open after grace, and server.Close's
+// error.
+func Shutdown(server *http.Server, guest *Handler, grace time.Duration) (bool, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), grace)
+	defer cancel()
+	if server.Shutdown(ctx) == nil {
+		return false, nil
+	}
+	if guest != nil {
+		detachCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		guest.Detach(detachCtx)
+		cancel()
+	}
+	return true, server.Close()
 }
 
 // Routes serves the guest data-plane paths with guest and every other path
@@ -292,7 +356,7 @@ func (h *Handler) start(w http.ResponseWriter, r *http.Request, id, token string
 		http.Error(w, "invalid process payload", http.StatusBadRequest)
 		return
 	}
-	if request.Tag != "" && !vm.ValidTag(request.Tag) {
+	if request.Tag != "" && !guestagent.ValidTag(request.Tag) {
 		http.Error(w, "invalid process tag: use 1-64 characters of [a-z0-9-]", http.StatusBadRequest)
 		return
 	}
@@ -307,7 +371,6 @@ func (h *Handler) start(w http.ResponseWriter, r *http.Request, id, token string
 		}
 	}
 	stream := h.newStream(w, flusher)
-	stream.open()
 	command := vm.Command{Args: append([]string{request.Process.Command}, request.Process.Args...), Dir: request.Process.Dir, Env: request.Process.Env, User: "user", Tag: request.Tag}
 	h.stream(r, id, token, stream, request.Tag, func(ctx context.Context, stdout, stderr io.Writer, onStart func(int)) (int, error) {
 		command.OnStart = onStart
@@ -333,44 +396,43 @@ func (h *Handler) connect(w http.ResponseWriter, r *http.Request, id, token stri
 		return
 	}
 	tag := *request.Process.Tag
-	if request.Process.PID != nil || !vm.ValidTag(tag) || request.StdoutOffset < 0 || request.StderrOffset < 0 {
+	if request.Process.PID != nil || !guestagent.ValidTag(tag) || request.StdoutOffset < 0 || request.StderrOffset < 0 {
 		http.Error(w, "invalid process payload: give only process.tag (1-64 characters of [a-z0-9-]) and non-negative stdoutOffset/stderrOffset", http.StatusBadRequest)
 		return
 	}
 	attacher, ok := h.Driver.(vm.Attacher)
-	if !ok {
+	var err error
+	if ok {
+		err = attacher.Attachable(r.Context(), id)
+	}
+	if !ok || errors.Is(err, vm.ErrAttachUnsupported) {
 		http.Error(w, vm.ErrAttachUnsupported.Error(), http.StatusNotImplemented)
 		return
 	}
+	// Any other failure to check recurs in Attach, which reports it.
 	stream := h.newStream(w, flusher)
 	attachment := vm.Attachment{Tag: tag, StdoutOffset: request.StdoutOffset, StderrOffset: request.StderrOffset}
 	h.stream(r, id, token, stream, tag, func(ctx context.Context, stdout, stderr io.Writer, onStart func(int)) (int, error) {
 		attachment.OnStart = onStart
-		code, err := attacher.Attach(ctx, id, attachment, stdout, stderr)
-		if err != nil && errors.Is(err, vm.ErrAttachUnsupported) && !stream.opened() {
-			http.Error(w, vm.ErrAttachUnsupported.Error(), http.StatusNotImplemented)
-			return code, errAnswered
-		}
-		return code, err
+		return attacher.Attach(ctx, id, attachment, stdout, stderr)
 	})
 }
 
-// errAnswered: the run already answered the request without a stream.
-var errAnswered = errors.New("request answered")
-
-// refusals are the tagged-command errors that leave the guest as it was:
-// the stream ends with their connect code and the sandbox is kept.
+// refusals are the tagged-command errors that leave the guest's commands as
+// they were: the stream ends with their connect code and the sandbox is
+// kept.
 var refusals = []struct {
 	err     error
 	code    string
 	message string
 }{
 	{vm.ErrAttachUnsupported, "unimplemented", vm.ErrAttachUnsupported.Error()},
-	{vm.ErrUnknownTag, "not_found", "no command with this tag in the sandbox (never started, or its record was freed)"},
-	{vm.ErrTagInUse, "already_exists", "a command with this tag is still running or its end was not delivered yet; connect to it instead"},
-	{vm.ErrTooManyTags, "resource_exhausted", "the sandbox keeps its maximum of tagged commands"},
-	{vm.ErrOutputDropped, "out_of_range", "an offset is below the oldest output still kept for this tag"},
-	{vm.ErrOffsetBeyondEnd, "out_of_range", "an offset is past the output the process wrote"},
+	{guestagent.ErrUnknownTag, "not_found", "no command with this tag in the sandbox (never started, or its record was freed)"},
+	{guestagent.ErrTagInUse, "already_exists", "a command with this tag is still running or its end was not delivered yet; connect to it instead"},
+	{guestagent.ErrTooManyTags, "resource_exhausted", "the sandbox keeps its maximum of tagged commands"},
+	{guestagent.ErrOutputDropped, "out_of_range", "an offset is below the oldest output still kept for this tag"},
+	{guestagent.ErrOffsetBeyondEnd, "out_of_range", "an offset is past the output the process wrote"},
+	{guestagent.ErrReplaced, "aborted", "a newer process.Process/Connect stream took over this process, which keeps running; sandbox kept"},
 }
 
 func (h *Handler) newStream(w http.ResponseWriter, flusher http.Flusher) *eventWriter {
@@ -378,24 +440,33 @@ func (h *Handler) newStream(w http.ResponseWriter, flusher http.Flusher) *eventW
 	if limit <= 0 {
 		limit = defaultMaxOutput
 	}
+	w.Header().Set("Content-Type", connectMediaType)
+	w.Header().Set("connect-protocol-version", "1")
+	w.WriteHeader(http.StatusOK)
+	flusher.Flush()
 	return &eventWriter{w: w, flush: flusher, outputLimit: limit}
 }
 
 // stream runs one guest command through run and writes its events: start
-// (with the tag of a tagged command), data and end. h.Closing detaches the
-// run: a tagged command keeps running for Connect, and the sandbox is kept.
+// (with the tag of a tagged command), data and end. Detach ends the run
+// with guestagent.ErrDetached: a tagged command keeps running for Connect,
+// and the sandbox is kept.
 func (h *Handler) stream(r *http.Request, id, token string, stream *eventWriter, tag string, run func(ctx context.Context, stdout, stderr io.Writer, onStart func(int)) (int, error)) {
+	closing, ok := h.track()
+	if !ok {
+		_ = stream.errorFrame("unavailable", "sandboxd is shutting down; sandbox kept")
+		return
+	}
+	defer h.streams.Done()
 	ctx, cancel := context.WithCancelCause(r.Context())
 	defer cancel(nil)
-	if h.Closing != nil {
-		go func() {
-			select {
-			case <-h.Closing:
-				cancel(vm.ErrDetached)
-			case <-ctx.Done():
-			}
-		}()
-	}
+	go func() {
+		select {
+		case <-closing:
+			cancel(guestagent.ErrDetached)
+		case <-ctx.Done():
+		}
+	}()
 	started := false
 	onStart := func(pid int) {
 		if pid > 0 {
@@ -408,26 +479,25 @@ func (h *Handler) stream(r *http.Request, id, token string, stream *eventWriter,
 		}
 	}
 	code, err := run(ctx, &outputWriter{stream: stream, kind: "stdout"}, &outputWriter{stream: stream, kind: "stderr"}, onStart)
-	if errors.Is(err, errAnswered) {
-		return
-	}
 	stream.outputMu.Lock()
 	outputErr := stream.outputErr
 	stream.outputMu.Unlock()
-	if err != nil && outputErr == nil && r.Context().Err() == nil {
-		if errors.Is(context.Cause(ctx), vm.ErrDetached) {
+	if err != nil && outputErr == nil {
+		// A refusal reached the guest, which kept its commands as they
+		// were, even if the caller went away meanwhile.
+		for _, refusal := range refusals {
+			if errors.Is(err, refusal.err) {
+				_ = stream.errorFrame(refusal.code, refusal.message)
+				return
+			}
+		}
+		if r.Context().Err() == nil && errors.Is(context.Cause(ctx), guestagent.ErrDetached) {
 			message := "sandboxd is shutting down; sandbox kept"
 			if tag != "" {
 				message += "; the command keeps running: re-attach with process.Process/Connect"
 			}
 			_ = stream.errorFrame("unavailable", message)
 			return
-		}
-		for _, refusal := range refusals {
-			if errors.Is(err, refusal.err) {
-				_ = stream.errorFrame(refusal.code, refusal.message)
-				return
-			}
 		}
 	}
 	if err != nil && outputErr == nil && retryable(r, err) {
@@ -459,32 +529,6 @@ type eventWriter struct {
 	outputBytes int64
 	outputErr   error
 	outputLimit int64
-	headers     bool
-}
-
-// open writes the connect stream's response headers once.
-func (s *eventWriter) open() {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.openLocked()
-}
-
-func (s *eventWriter) openLocked() {
-	if s.headers {
-		return
-	}
-	s.headers = true
-	s.w.Header().Set("Content-Type", connectMediaType)
-	s.w.Header().Set("connect-protocol-version", "1")
-	s.w.WriteHeader(http.StatusOK)
-	s.flush.Flush()
-}
-
-// opened reports whether the response headers were written.
-func (s *eventWriter) opened() bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.headers
 }
 
 // errorFrame ends the stream with a connect error.
@@ -507,7 +551,6 @@ func (s *eventWriter) event(event any) error {
 func (s *eventWriter) frame(flag byte, payload []byte) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.openLocked()
 	var header [5]byte
 	header[0] = flag
 	binary.BigEndian.PutUint32(header[1:], uint32(len(payload)))

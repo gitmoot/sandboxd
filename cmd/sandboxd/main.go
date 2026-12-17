@@ -283,6 +283,7 @@ func run(ctx context.Context, args []string) (runErr error) {
 		}
 	}
 	var handler http.Handler
+	var guest *envd.Handler
 	if workerMode {
 		server, err := worker.NewServer(driver, workerDeclaration(*driverName, *workerID, control.Declared(*template, *image, registered.Templates), *cpus, *memory, *maxVMs, slotNames), workerKey, *maxTTL)
 		if err != nil {
@@ -325,7 +326,7 @@ func run(ctx context.Context, args []string) (runErr error) {
 				}
 			}
 		}()
-		guest := &envd.Handler{Driver: service.Guests(), Authorizer: service, Domain: *domain, GatewayHost: *gatewayHost, Closing: ctx.Done()}
+		guest = &envd.Handler{Driver: service.Guests(), Authorizer: service, Domain: *domain, GatewayHost: *gatewayHost}
 		handler = envd.Routes(guest, portProxy(service, *domain, *gatewayHost, *portHosts, *portStreams), service.Handler())
 	}
 	listener, err := net.Listen("tcp", *listen)
@@ -405,16 +406,14 @@ func run(ctx context.Context, args []string) (runErr error) {
 		}
 		return fmt.Errorf("model relay stopped: %w", err)
 	case <-ctx.Done():
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-		defer cancel()
 		// A stream still open after the grace period (a long exec, a port
-		// stream) is cut; that is still a clean exit, which -fc-keep-guests
-		// needs to keep its guests.
-		if err := server.Shutdown(shutdownCtx); err != nil {
-			log.Printf("closing connections still open after 15 s: %v", err)
-			return server.Close()
+		// stream) is cut, a process stream detached first; that is still a
+		// clean exit, which -fc-keep-guests needs to keep its guests.
+		cut, err := envd.Shutdown(server, guest, 15*time.Second)
+		if cut {
+			log.Printf("closed connections still open after 15 s")
 		}
-		return nil
+		return err
 	}
 }
 

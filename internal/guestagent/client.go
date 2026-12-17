@@ -180,7 +180,8 @@ func contextErr(ctx context.Context, err error) error {
 // A tagged request (Request.Tag) needs an agent reporting FeatureAttach. When
 // ctx ends, Exec cancels the command with FrameCancel before closing conn,
 // unless ctx's cause is ErrDetached: the command then keeps running in the
-// guest, for Attach.
+// guest, for Attach. A later Attach to the tag ends this stream with
+// ErrReplaced; the command keeps running.
 func Exec(ctx context.Context, conn io.ReadWriteCloser, request Request, stdout, stderr io.Writer, onStart func(int)) (int, error) {
 	request.Op = OpExec
 	return command(ctx, conn, request, request.Tag != "", stdout, stderr, onStart)
@@ -191,7 +192,8 @@ func Exec(ctx context.Context, conn io.ReadWriteCloser, request Request, stdout,
 // stderrOffset (bytes of each stream already received), its live output and
 // its exit status. ctx ending cancels the command as in a tagged Exec. An
 // unknown tag is ErrUnknownTag, an offset below what the agent kept
-// ErrOutputDropped.
+// ErrOutputDropped, and a later Attach to the tag ends this one with
+// ErrReplaced.
 func Attach(ctx context.Context, conn io.ReadWriteCloser, tag string, stdoutOffset, stderrOffset int64, stdout, stderr io.Writer, onStart func(int)) (int, error) {
 	request := Request{Op: OpAttach, Tag: tag, StdoutOffset: stdoutOffset, StderrOffset: stderrOffset}
 	return command(ctx, conn, request, true, stdout, stderr, onStart)

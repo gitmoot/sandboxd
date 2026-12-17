@@ -155,17 +155,15 @@ type Command struct {
 	// OnStart receives the host-side execution process ID after a successful
 	// start. It is a correlation ID, not the Linux guest PID.
 	OnStart func(int)
-	// Tag, when set (ValidTag), makes the command re-attachable: it keeps
-	// running when Run ends with a ctx whose cause is ErrDetached, and
-	// Attacher.Attach streams it again. Any other end of ctx still cancels
-	// it. A driver that cannot keep tagged commands refuses a tagged Run
-	// with ErrAttachUnsupported; it never runs one untagged.
+	// Tag, when set (guestagent.ValidTag, checked by the caller), makes the
+	// command re-attachable: it keeps running when Run ends with a ctx
+	// whose cause is guestagent.ErrDetached, and Attacher.Attach streams it
+	// again. Any other end of ctx still cancels it. A driver that cannot
+	// keep tagged commands refuses a tagged Run with ErrAttachUnsupported;
+	// it never runs one untagged. The guest's refusals are guestagent's
+	// typed errors (guestagent.ErrTagInUse...).
 	Tag string
 }
-
-// ValidTag reports whether tag may name a tagged command: 1-64 characters
-// of [a-z0-9-].
-func ValidTag(tag string) bool { return guestagent.ValidTag(tag) }
 
 // Attachment names a tagged command to attach to and the bytes of each of
 // its streams the caller already received.
@@ -178,34 +176,21 @@ type Attachment struct {
 }
 
 // Attacher is implemented by drivers whose guests keep tagged commands.
-// Attach streams the tagged command's remaining kept output from the
-// attachment's offsets, its live output and its exit status, as Run does;
-// it replaces a stream attached before, which ends without an exit status.
-// ctx ending cancels the command, unless its cause is ErrDetached.
+// Attachable reports whether VM id can keep them (ErrAttachUnsupported when
+// it cannot). Attach streams the tagged command's remaining kept output from
+// the attachment's offsets (guestagent.ValidTag and non-negative, checked by
+// the caller), its live output and its exit status, as Run does; it
+// replaces a stream attached before, which ends with
+// guestagent.ErrReplaced. ctx ending cancels the command, unless its cause
+// is guestagent.ErrDetached.
 type Attacher interface {
+	Attachable(ctx context.Context, id string) error
 	Attach(ctx context.Context, id string, attachment Attachment, stdout, stderr io.Writer) (exitCode int, err error)
 }
 
-// Errors of tagged commands.
-var (
-	// ErrAttachUnsupported: the driver, worker or guest image cannot keep
-	// tagged commands.
-	ErrAttachUnsupported = errors.New("re-attachable (tagged) commands are not supported by this guest; rebuild its image with this sandboxd version")
-	// ErrUnknownTag: the guest keeps no command under the tag (never
-	// started, or freed after its grace period).
-	ErrUnknownTag = guestagent.ErrUnknownTag
-	// ErrTagInUse: a command under the tag still runs or was not delivered.
-	ErrTagInUse = guestagent.ErrTagInUse
-	// ErrTooManyTags: the guest keeps its maximum of tagged commands.
-	ErrTooManyTags = guestagent.ErrTooManyTags
-	// ErrOutputDropped: an attach offset is below what the guest kept.
-	ErrOutputDropped = guestagent.ErrOutputDropped
-	// ErrOffsetBeyondEnd: an attach offset is past the output written.
-	ErrOffsetBeyondEnd = guestagent.ErrOffsetBeyondEnd
-	// ErrDetached is the context cause that ends a tagged Run or Attach
-	// without cancelling the command.
-	ErrDetached = guestagent.ErrDetached
-)
+// ErrAttachUnsupported: the driver, worker or guest image cannot keep tagged
+// commands.
+var ErrAttachUnsupported = errors.New("re-attachable (tagged) commands are not supported by this guest; rebuild its image with this sandboxd version")
 
 // Driver provides one VM per job attempt. List must return a complete inventory
 // or an error; callers must not infer absence from an incomplete observation.

@@ -54,12 +54,13 @@ type Server struct {
 	// Restore serves OpRestore with the request's entropy and wall clock
 	// (Unix nanoseconds); nil refuses it. A real guest uses ApplyRestore.
 	Restore func(entropy []byte, unixNano int64) error
-	// TagOutputBytes and TagGrace override the package's TagOutputBytes
-	// and TagGrace when positive; they exist only for tests.
-	TagOutputBytes int64
-	TagGrace       time.Duration
 
 	next atomic.Int64
+
+	// tagOutputBytes and tagGrace replace TagOutputBytes and TagGrace when
+	// set (by tests).
+	tagOutputBytes int64
+	tagGrace       time.Duration
 
 	tagsMu sync.Mutex
 	tags   map[string]*tagged

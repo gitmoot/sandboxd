@@ -2,9 +2,11 @@ package guestagent
 
 import (
 	"bufio"
+	"cmp"
 	"fmt"
 	"io"
 	"slices"
+	"sort"
 	"sync"
 	"syscall"
 	"time"
@@ -25,6 +27,11 @@ var (
 // starts another, so many small writes do not each cost a chunk.
 const maxChunkBytes = 64 << 10
 
+// replacedWait is how long a replaced connection's pump gets to write its
+// ReasonReplaced Result (its host may not be reading) before the agent
+// closes the connection.
+const replacedWait = 5 * time.Second
+
 // tagged is a tagged command's record: the newest output of each stream (at
 // most limit bytes each), its result once it exited, and the one host
 // connection attached to it, if any. The command runs on its own, whatever
@@ -36,16 +43,15 @@ type tagged struct {
 	mu   sync.Mutex
 	cond *sync.Cond
 	id   int
-	// chunks is the kept output of both streams, in the order it was
-	// written; start and end are each stream's kept-start and total byte
-	// offsets.
-	chunks     []outputChunk
-	start, end [2]int64
-	att        *attachment
-	pid        int
-	done       bool
-	result     Result
-	cancelled  bool
+	// streams is the kept output of stdout and stderr; seq numbers their
+	// chunks across both streams in the order they were written.
+	streams   [2]streamRecord
+	seq       uint64
+	att       *attachment
+	pid       int
+	done      bool
+	result    Result
+	cancelled bool
 	// delivered: the grace period runs (the result was written to a host,
 	// or the command exited after a cancel), from graceSince.
 	delivered  bool
@@ -54,34 +60,37 @@ type tagged struct {
 	released   bool
 }
 
+// streamRecord is the kept output of one stream: chunks[head:], in offset
+// order, holding bytes start to end of the stream. Dropped chunks before
+// head are compacted away once they are at least half of the slice.
+type streamRecord struct {
+	chunks     []outputChunk
+	head       int
+	start, end int64
+}
+
 // outputChunk is part of one stream; offset is that stream's byte offset of
-// data[0]. A chunk's bytes are never modified once written, so a pump may
-// send a slice of them without the lock.
+// data[0] and seq its place in the order both streams were written. A
+// chunk's bytes are never modified once written, so a pump may send a slice
+// of them without the lock.
 type outputChunk struct {
-	stream int
+	seq    uint64
 	offset int64
 	data   []byte
 }
 
 // attachment is a host connection attached to a tagged command; pos is the
-// next byte of each stream it is sent.
+// next byte of each stream it is sent. replaced is set when a newer attach
+// took over; ended is closed once its pump returned.
 type attachment struct {
-	pos  [2]int64
-	conn io.Closer
+	pos      [2]int64
+	conn     io.Closer
+	replaced bool
+	ended    chan struct{}
 }
 
-func (s *Server) tagLimit() int64 {
-	if s.TagOutputBytes > 0 {
-		return s.TagOutputBytes
-	}
-	return TagOutputBytes
-}
-
-func (s *Server) tagGrace() time.Duration {
-	if s.TagGrace > 0 {
-		return s.TagGrace
-	}
-	return TagGrace
+func newAttachment(conn io.Closer, pos [2]int64) *attachment {
+	return &attachment{pos: pos, conn: conn, ended: make(chan struct{})}
 }
 
 // register reserves tag for a new command. A command under the tag that
@@ -115,7 +124,7 @@ func (s *Server) register(tag string) (*tagged, Result) {
 		}
 		s.dropLocked(oldest)
 	}
-	t := &tagged{tag: tag, limit: s.tagLimit()}
+	t := &tagged{tag: tag, limit: cmp.Or(s.tagOutputBytes, TagOutputBytes)}
 	t.cond = sync.NewCond(&t.mu)
 	s.tags[tag] = t
 	return t, Result{}
@@ -128,14 +137,14 @@ func (t *tagged) freeable() bool {
 }
 
 // dropLocked frees t's record; s.tagsMu is held. A connection still
-// attached to it ends without a result.
+// attached to it gets a ReasonUnknownTag Result.
 func (s *Server) dropLocked(t *tagged) {
 	if s.tags[t.tag] == t {
 		delete(s.tags, t.tag)
 	}
 	t.mu.Lock()
 	t.released = true
-	t.chunks = nil
+	t.streams = [2]streamRecord{}
 	if t.timer != nil {
 		t.timer.Stop()
 	}
@@ -161,7 +170,7 @@ func (s *Server) startGrace(t *tagged) {
 	if t.timer != nil {
 		t.timer.Stop()
 	}
-	t.timer = time.AfterFunc(s.tagGrace(), func() { s.drop(t) })
+	t.timer = time.AfterFunc(cmp.Or(s.tagGrace, TagGrace), func() { s.drop(t) })
 }
 
 // execTagged starts a tagged command, attached to conn. Only a refusal
@@ -178,13 +187,14 @@ func (s *Server) execTagged(conn io.ReadWriteCloser, reader *bufio.Reader, reque
 	if refused.Error != "" {
 		return refused
 	}
-	a := &attachment{conn: conn}
+	a := newAttachment(conn, [2]int64{})
 	t.mu.Lock()
 	t.id = int(s.next.Add(1))
 	t.att = a
 	id := t.id
 	t.mu.Unlock()
 	if err := WriteJSONFrame(conn, FrameStarted, Started{ID: id}); err != nil {
+		close(a.ended)
 		s.drop(t) // never started: the tag is free again
 		return Result{Error: err.Error()}
 	}
@@ -204,9 +214,9 @@ func (s *Server) execTagged(conn io.ReadWriteCloser, reader *bufio.Reader, reque
 	return Result{}
 }
 
-// attach attaches conn to a kept tagged command, replacing (and closing)
-// the connection attached before. Only a refusal before FrameStarted
-// returns an Error.
+// attach attaches conn to a kept tagged command, replacing the connection
+// attached before: that one gets a ReasonReplaced Result and is closed.
+// Only a refusal before FrameStarted returns an Error.
 func (s *Server) attach(conn io.ReadWriteCloser, reader *bufio.Reader, request Request) Result {
 	if !ValidTag(request.Tag) {
 		return Result{Error: fmt.Sprintf("invalid guest command tag %q", request.Tag)}
@@ -225,27 +235,32 @@ func (s *Server) attach(conn io.ReadWriteCloser, reader *bufio.Reader, request R
 		return unknown
 	}
 	for i, offset := range offsets {
-		if offset < 0 || offset > t.end[i] {
-			end := t.end[i]
+		r := &t.streams[i]
+		if offset < 0 || offset > r.end {
+			end := r.end
 			t.mu.Unlock()
 			return Result{Error: fmt.Sprintf("%s offset %d is outside the %d bytes written", streamNames[i], offset, end), Reason: ReasonOffsetBeyondEnd}
 		}
-		if offset < t.start[i] {
-			start := t.start[i]
+		if offset < r.start {
+			start := r.start
 			t.mu.Unlock()
 			return Result{Error: fmt.Sprintf("%s bytes before offset %d were dropped (more than %d bytes kept)", streamNames[i], start, t.limit), Reason: ReasonOutputDropped}
 		}
 	}
 	old := t.att
-	a := &attachment{pos: offsets, conn: conn}
+	if old != nil {
+		old.replaced = true
+	}
+	a := newAttachment(conn, offsets)
 	t.att = a
 	id := t.id
 	t.cond.Broadcast()
 	t.mu.Unlock()
 	if old != nil {
-		_ = old.conn.Close()
+		go old.closeReplaced()
 	}
 	if err := WriteJSONFrame(conn, FrameStarted, Started{ID: id}); err != nil {
+		close(a.ended)
 		t.detach(a)
 		return Result{}
 	}
@@ -253,9 +268,23 @@ func (s *Server) attach(conn io.ReadWriteCloser, reader *bufio.Reader, request R
 	return Result{}
 }
 
+// closeReplaced closes a replaced attachment's connection unless its pump
+// wrote the ReasonReplaced Result and returned within replacedWait (the
+// connection is then closed by ServeConn).
+func (a *attachment) closeReplaced() {
+	timer := time.NewTimer(replacedWait)
+	defer timer.Stop()
+	select {
+	case <-a.ended:
+	case <-timer.C:
+		_ = a.conn.Close()
+	}
+}
+
 // serveAttached streams t to conn while a is attached: FrameCancel from the
 // host kills the command; the host closing conn only detaches it.
 func (s *Server) serveAttached(conn io.Writer, reader *bufio.Reader, t *tagged, a *attachment) {
+	defer close(a.ended)
 	go func() {
 		for {
 			kind, _, err := ReadFrame(reader)
@@ -263,7 +292,7 @@ func (s *Server) serveAttached(conn io.Writer, reader *bufio.Reader, t *tagged, 
 				t.detach(a)
 				return
 			}
-			s.cancel(t)
+			s.cancel(t, a)
 		}
 	}()
 	if t.pump(conn, a) {
@@ -280,10 +309,15 @@ func (t *tagged) detach(a *attachment) {
 	}
 }
 
-// cancel kills the command's process group. The host gave the command up,
-// so once it exited its record is in its grace period.
-func (s *Server) cancel(t *tagged) {
+// cancel kills the command's process group if a is still attached: a
+// replaced connection no longer speaks for the command. The host gave the
+// command up, so once it exited its record is in its grace period.
+func (s *Server) cancel(t *tagged, a *attachment) {
 	t.mu.Lock()
+	if t.att != a {
+		t.mu.Unlock()
+		return
+	}
 	t.cancelled = true
 	done := t.done
 	if !done && t.pid > 0 {
@@ -307,7 +341,9 @@ func (s *Server) finish(t *tagged, result Result) {
 }
 
 // pump sends t's output from a's offsets, then its result, while a stays
-// attached. It reports whether the result was written.
+// attached. It reports whether the command's result was written. A pump
+// whose attachment was replaced, or whose record was freed, ends with a
+// Result naming why.
 func (t *tagged) pump(w io.Writer, a *attachment) bool {
 	for {
 		t.mu.Lock()
@@ -315,9 +351,19 @@ func (t *tagged) pump(w io.Writer, a *attachment) bool {
 		var offset int64
 		var data []byte
 		for {
-			if t.att != a || t.released {
+			if t.released || a.replaced {
+				replaced := a.replaced && !t.released
 				t.mu.Unlock()
+				if replaced {
+					_ = WriteJSONFrame(w, FrameResult, Result{Error: fmt.Sprintf("a newer attach took over guest command %q", t.tag), Reason: ReasonReplaced})
+				} else {
+					_ = WriteJSONFrame(w, FrameResult, Result{Error: fmt.Sprintf("the record of guest command %q was freed", t.tag), Reason: ReasonUnknownTag})
+				}
 				return false
+			}
+			if t.att != a {
+				t.mu.Unlock()
+				return false // the host went away
 			}
 			if stream, offset, data = t.nextLocked(a); data != nil || t.done {
 				break
@@ -342,23 +388,37 @@ func (t *tagged) pump(w io.Writer, a *attachment) bool {
 	}
 }
 
-// nextLocked returns the oldest output not yet sent to a: its stream, its
-// stream offset and at most MaxFrameBytes of it; nil data when a has
-// everything written so far.
+// nextLocked returns the oldest output not yet sent to a, in the order both
+// streams were written: its stream, its stream offset and at most
+// MaxFrameBytes of it; nil data when a has everything written so far.
 func (t *tagged) nextLocked(a *attachment) (int, int64, []byte) {
-	for _, c := range t.chunks {
-		pos := a.pos[c.stream]
-		if pos >= c.offset+int64(len(c.data)) {
-			continue
+	stream := -1
+	var next *outputChunk
+	for i := range t.streams {
+		if c := t.streams[i].chunkAt(a.pos[i]); c != nil && (next == nil || c.seq < next.seq) {
+			stream, next = i, c
 		}
-		from := max(pos-c.offset, 0)
-		data := c.data[from:]
-		if len(data) > MaxFrameBytes {
-			data = data[:MaxFrameBytes]
-		}
-		return c.stream, c.offset + from, data
 	}
-	return 0, 0, nil
+	if next == nil {
+		return 0, 0, nil
+	}
+	from := max(a.pos[stream]-next.offset, 0)
+	data := next.data[from:]
+	if len(data) > MaxFrameBytes {
+		data = data[:MaxFrameBytes]
+	}
+	return stream, next.offset + from, data
+}
+
+// chunkAt returns the kept chunk holding byte pos (the first kept one when
+// pos is before the kept start), nil when pos is the end.
+func (r *streamRecord) chunkAt(pos int64) *outputChunk {
+	if pos >= r.end {
+		return nil
+	}
+	kept := r.chunks[r.head:]
+	k := sort.Search(len(kept), func(k int) bool { return kept[k].offset+int64(len(kept[k].data)) > pos })
+	return &kept[k]
 }
 
 // recordWriter appends one stream of a tagged command to its record. While a
@@ -384,32 +444,40 @@ func (w recordWriter) Write(p []byte) (int, error) {
 }
 
 func (w recordWriter) writeLocked(p []byte) {
-	t, i := w.t, w.stream
-	for t.att != nil && !t.released && t.end[i]+int64(len(p))-t.att.pos[i] > t.limit {
+	t := w.t
+	r := &t.streams[w.stream]
+	for t.att != nil && !t.released && r.end+int64(len(p))-t.att.pos[w.stream] > t.limit {
 		t.cond.Wait()
 	}
 	if t.released {
 		return
 	}
-	if n := len(t.chunks); n > 0 && t.chunks[n-1].stream == i && len(t.chunks[n-1].data) < maxChunkBytes {
+	if n := len(r.chunks); n > r.head && r.chunks[n-1].seq == t.seq && len(r.chunks[n-1].data) < maxChunkBytes {
+		// The newest chunk of both streams is this stream's: grow it.
 		// Appending never changes bytes a pump may hold a slice of.
-		t.chunks[n-1].data = append(t.chunks[n-1].data, p...)
+		r.chunks[n-1].data = append(r.chunks[n-1].data, p...)
 	} else {
-		t.chunks = append(t.chunks, outputChunk{stream: i, offset: t.end[i], data: slices.Clone(p)})
+		t.seq++
+		r.chunks = append(r.chunks, outputChunk{seq: t.seq, offset: r.end, data: slices.Clone(p)})
 	}
-	t.end[i] += int64(len(p))
-	for t.end[i]-t.start[i] > t.limit {
-		excess := t.end[i] - t.start[i] - t.limit
-		k := slices.IndexFunc(t.chunks, func(c outputChunk) bool { return c.stream == i })
-		c := &t.chunks[k]
+	r.end += int64(len(p))
+	for r.end-r.start > t.limit {
+		excess := r.end - r.start - t.limit
+		c := &r.chunks[r.head]
 		if int64(len(c.data)) <= excess {
-			t.start[i] += int64(len(c.data))
-			t.chunks = slices.Delete(t.chunks, k, k+1)
+			r.start += int64(len(c.data))
+			*c = outputChunk{}
+			r.head++
 		} else {
 			c.data = c.data[excess:]
 			c.offset += excess
-			t.start[i] += excess
+			r.start += excess
 		}
+	}
+	if r.head > 0 && 2*r.head >= len(r.chunks) {
+		n := copy(r.chunks, r.chunks[r.head:])
+		clear(r.chunks[n:])
+		r.chunks, r.head = r.chunks[:n], 0
 	}
 	t.cond.Broadcast()
 }

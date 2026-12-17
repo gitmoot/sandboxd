@@ -53,6 +53,7 @@ type fakeFCHost struct {
 	events        chan struct{}
 	subscriptions atomic.Int32
 	active        atomic.Int32 // MonitorRuleset calls still running
+	agentDials    atomic.Int32 // Dial calls (guest agent connections)
 	mu            sync.Mutex
 	t             *testing.T
 	free          uint64
@@ -597,6 +598,7 @@ func (h *fakeFCHost) bootGuest(id, chroot string, features []string, guest strin
 }
 
 func (h *fakeFCHost) Dial(ctx context.Context, chroot string, _ int) (net.Conn, error) {
+	h.agentDials.Add(1)
 	h.mu.Lock()
 	owner := os.Getuid() + h.ownerShift
 	h.mu.Unlock()
@@ -1135,7 +1137,7 @@ func TestFirecrackerTaggedRunDetachesAndAttaches(t *testing.T) {
 		started <- id
 	}}, writerFunc(func(p []byte) (int, error) {
 		if string(p) == "one\n" {
-			detach(ErrDetached)
+			detach(guestagent.ErrDetached)
 		}
 		return len(p), nil
 	}), io.Discard)
@@ -1151,8 +1153,38 @@ func TestFirecrackerTaggedRunDetachesAndAttaches(t *testing.T) {
 	if err != nil || code != 4 || stdout.String() != "two\n" || attached != <-started {
 		t.Fatalf("attach: code=%d err=%v stdout=%q attached=%d", code, err, stdout.String(), attached)
 	}
-	if _, err := d.Attach(context.Background(), fcTestID, Attachment{Tag: "other"}, io.Discard, io.Discard); !errors.Is(err, ErrUnknownTag) {
+	if _, err := d.Attach(context.Background(), fcTestID, Attachment{Tag: "other"}, io.Discard, io.Discard); !errors.Is(err, guestagent.ErrUnknownTag) {
 		t.Fatalf("unknown tag: %v", err)
+	}
+}
+
+// A VM's agent features do not change while it lives: the driver asks for
+// FeatureAttach once, not with a dial and ping before every tagged Run or
+// Attach.
+func TestFirecrackerAttachFeatureAskedOncePerVM(t *testing.T) {
+	d, host, cfg := newTestFirecracker(t)
+	if _, err := d.Create(context.Background(), Spec{ID: fcTestID, Image: cfg.Images[0], Network: "sbx0", CPUs: 1, MemoryMiB: 512}); err != nil {
+		t.Fatal(err)
+	}
+	for i := range 3 {
+		before := host.agentDials.Load()
+		tag := fmt.Sprintf("job-%d", i)
+		if code, err := d.Run(context.Background(), fcTestID, Command{Tag: tag, Args: []string{"true"}}, io.Discard, io.Discard); err != nil || code != 0 {
+			t.Fatalf("tagged run %d: %d %v", i, code, err)
+		}
+		// The Run delivered the end: the record replays it or is freed.
+		if _, err := d.Attach(context.Background(), fcTestID, Attachment{Tag: tag}, io.Discard, io.Discard); err != nil && !errors.Is(err, guestagent.ErrUnknownTag) {
+			t.Fatalf("attach %d: %v", i, err)
+		}
+		// One connection for the Run, one for the Attach, plus the
+		// feature check the first time only.
+		want := int32(2)
+		if i == 0 {
+			want = 3
+		}
+		if dials := host.agentDials.Load() - before; dials != want {
+			t.Fatalf("round %d dialled the agent %d times, want %d", i, dials, want)
+		}
 	}
 }
 

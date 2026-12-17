@@ -190,6 +190,11 @@ type FirecrackerDriver struct {
 	// them.
 	writesMu sync.Mutex
 	writes   map[*fcWrite]struct{}
+
+	// attaches caches, per VM, whether its guest agent keeps tagged
+	// commands (agentAttaches); Destroy forgets the VM.
+	attachMu sync.Mutex
+	attaches map[string]bool
 }
 
 var (
@@ -199,6 +204,7 @@ var (
 	_ Volumes            = (*FirecrackerDriver)(nil)
 	_ EgressPolicies     = (*FirecrackerDriver)(nil)
 	_ HostMemoryReporter = (*FirecrackerDriver)(nil)
+	_ Attacher           = (*FirecrackerDriver)(nil)
 )
 
 // fcHost is every host operation the driver performs outside Root. The
@@ -1435,14 +1441,11 @@ func (d *FirecrackerDriver) Run(ctx context.Context, id string, command Command,
 			return 0, fmt.Errorf("unsafe guest environment variable %q", key)
 		}
 	}
-	if command.Tag != "" && !guestagent.ValidTag(command.Tag) {
-		return 0, fmt.Errorf("invalid guest command tag %q", command.Tag)
-	}
 	if err := d.running(id); err != nil {
 		return 0, err
 	}
 	if command.Tag != "" {
-		if err := d.requireAttach(ctx, id); err != nil {
+		if err := d.agentAttaches(ctx, id); err != nil {
 			return 0, err
 		}
 	}
@@ -1474,37 +1477,57 @@ func (d *FirecrackerDriver) Run(ctx context.Context, id string, command Command,
 	return code, nil
 }
 
-// requireAttach confirms VM id's guest agent keeps tagged commands: an older
-// agent ignores a tag and would run the command untagged.
-func (d *FirecrackerDriver) requireAttach(ctx context.Context, id string) error {
-	conn, err := d.dialAgent(ctx, id)
-	if err != nil {
-		return err
+// agentAttaches confirms VM id's guest agent keeps tagged commands: an
+// older agent ignores a tag and would run the command untagged. An agent's
+// features do not change while its VM lives, so the answer is asked once
+// per VM.
+func (d *FirecrackerDriver) agentAttaches(ctx context.Context, id string) error {
+	d.attachMu.Lock()
+	attaches, known := d.attaches[id]
+	d.attachMu.Unlock()
+	if !known {
+		conn, err := d.dialAgent(ctx, id)
+		if err != nil {
+			return err
+		}
+		features, err := guestagent.Ping(ctx, conn)
+		_ = conn.Close()
+		if err != nil {
+			return err
+		}
+		attaches = slices.Contains(features, guestagent.FeatureAttach)
+		d.attachMu.Lock()
+		if d.attaches == nil {
+			d.attaches = make(map[string]bool)
+		}
+		d.attaches[id] = attaches
+		d.attachMu.Unlock()
 	}
-	features, err := guestagent.Ping(ctx, conn)
-	_ = conn.Close()
-	if err != nil {
-		return err
-	}
-	if !slices.Contains(features, guestagent.FeatureAttach) {
+	if !attaches {
 		return ErrAttachUnsupported
 	}
 	return nil
 }
 
-// Attach re-attaches to a tagged command of VM id (Attacher). Cancelling
-// ctx cancels the command unless its cause is ErrDetached.
-func (d *FirecrackerDriver) Attach(ctx context.Context, id string, attachment Attachment, stdout, stderr io.Writer) (int, error) {
-	if !guestagent.ValidTag(attachment.Tag) {
-		return 0, fmt.Errorf("invalid guest command tag %q", attachment.Tag)
-	}
-	if attachment.StdoutOffset < 0 || attachment.StderrOffset < 0 {
-		return 0, errors.New("negative guest output offset")
-	}
+func (d *FirecrackerDriver) forgetAttaches(id string) {
+	d.attachMu.Lock()
+	defer d.attachMu.Unlock()
+	delete(d.attaches, id)
+}
+
+// Attachable reports whether VM id runs and its guest agent keeps tagged
+// commands (Attacher).
+func (d *FirecrackerDriver) Attachable(ctx context.Context, id string) error {
 	if err := d.running(id); err != nil {
-		return 0, err
+		return err
 	}
-	if err := d.requireAttach(ctx, id); err != nil {
+	return d.agentAttaches(ctx, id)
+}
+
+// Attach re-attaches to a tagged command of VM id (Attacher). Cancelling
+// ctx cancels the command unless its cause is guestagent.ErrDetached.
+func (d *FirecrackerDriver) Attach(ctx context.Context, id string, attachment Attachment, stdout, stderr io.Writer) (int, error) {
+	if err := d.Attachable(ctx, id); err != nil {
 		return 0, err
 	}
 	conn, err := d.dialAgent(ctx, id)
@@ -1649,6 +1672,7 @@ func (d *FirecrackerDriver) destroy(ctx context.Context, id string, syncVolume b
 	// Keep the console until the VM is gone, so a logs request racing this
 	// delete sees output or "not running", never "keeps no console".
 	defer d.dropConsole(id)
+	defer d.forgetAttaches(id)
 	vm, found, err := d.lookup(id)
 	if err != nil {
 		return err

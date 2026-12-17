@@ -67,9 +67,10 @@ const (
 	// already received), then its live output, then its Result, exactly as
 	// the OpExec that started it does, FrameStarted carrying the same ID.
 	// One host connection is attached to a tag at a time: a newer OpAttach
-	// replaces the attached connection, which the agent closes without a
-	// Result. The attached connection may cancel the command (FrameCancel).
-	// Only an agent reporting FeatureAttach serves it.
+	// replaces the attached connection, which gets a Result with
+	// ReasonReplaced and is closed; a FrameCancel it sends after that is
+	// ignored. The attached connection may cancel the command
+	// (FrameCancel). Only an agent reporting FeatureAttach serves it.
 	OpAttach = "attach"
 )
 
@@ -116,6 +117,9 @@ const (
 	// ReasonOffsetBeyondEnd: an attach offset is past the bytes its stream
 	// wrote (ErrOffsetBeyondEnd).
 	ReasonOffsetBeyondEnd = "offset-beyond-end"
+	// ReasonReplaced: a newer OpAttach took over the connection's command,
+	// which keeps running (ErrReplaced).
+	ReasonReplaced = "replaced"
 )
 
 // Typed errors of tagged commands, from a Result's Reason.
@@ -125,7 +129,18 @@ var (
 	ErrTooManyTags     = errors.New("too many tagged commands are kept in the guest")
 	ErrOutputDropped   = errors.New("output before the requested offset was dropped")
 	ErrOffsetBeyondEnd = errors.New("the requested offset is past the output written")
+	ErrReplaced        = errors.New("a newer attach took over the command")
 )
+
+// reasons maps every Result.Reason to its typed error.
+var reasons = map[string]error{
+	ReasonUnknownTag:      ErrUnknownTag,
+	ReasonTagInUse:        ErrTagInUse,
+	ReasonTooManyTags:     ErrTooManyTags,
+	ReasonOutputDropped:   ErrOutputDropped,
+	ReasonOffsetBeyondEnd: ErrOffsetBeyondEnd,
+	ReasonReplaced:        ErrReplaced,
+}
 
 // ErrDetached is the context cause with which a host ends a tagged command's
 // stream without cancelling the command (e.g. when sandboxd shuts down):
@@ -133,13 +148,8 @@ var (
 var ErrDetached = errors.New("host detached from the guest command")
 
 func reasonErr(result Result) error {
-	for _, typed := range []struct {
-		reason string
-		err    error
-	}{{ReasonUnknownTag, ErrUnknownTag}, {ReasonTagInUse, ErrTagInUse}, {ReasonTooManyTags, ErrTooManyTags}, {ReasonOutputDropped, ErrOutputDropped}, {ReasonOffsetBeyondEnd, ErrOffsetBeyondEnd}} {
-		if result.Reason == typed.reason {
-			return fmt.Errorf("%w: %s", typed.err, result.Error)
-		}
+	if err, ok := reasons[result.Reason]; ok {
+		return fmt.Errorf("%w: %s", err, result.Error)
 	}
 	return errors.New(result.Error)
 }
@@ -248,7 +258,8 @@ type Started struct {
 type Result struct {
 	Code  int    `json:"code"`
 	Error string `json:"error,omitempty"`
-	// Reason qualifies Error for tagged commands (ReasonUnknownTag...).
+	// Reason qualifies Error for tagged commands (ReasonUnknownTag...);
+	// the host maps it to a typed error (ErrUnknownTag...).
 	Reason string `json:"reason,omitempty"`
 	// DiskTotal and DiskUsed answer OpDisk, in bytes.
 	DiskTotal uint64 `json:"diskTotal,omitempty"`

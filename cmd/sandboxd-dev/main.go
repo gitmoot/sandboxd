@@ -153,7 +153,7 @@ func run(ctx context.Context, args []string) (runErr error) {
 		return err
 	}
 	defer service.Close()
-	guest := &envd.Handler{Driver: service.Guests(), Authorizer: service, Domain: *domain, GatewayHost: *gatewayHost, Closing: ctx.Done()}
+	guest := &envd.Handler{Driver: service.Guests(), Authorizer: service, Domain: *domain, GatewayHost: *gatewayHost}
 	listener, err := net.Listen("tcp", *listen)
 	if err != nil {
 		return err
@@ -166,9 +166,8 @@ func run(ctx context.Context, args []string) (runErr error) {
 	case err := <-done:
 		return err
 	case <-ctx.Done():
-		shutdown, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		return server.Shutdown(shutdown)
+		_, err := envd.Shutdown(server, guest, 10*time.Second)
+		return err
 	}
 }
 

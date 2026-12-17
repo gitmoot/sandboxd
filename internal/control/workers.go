@@ -976,6 +976,16 @@ func (g *Guests) Run(ctx context.Context, id string, command vm.Command, stdout,
 	return code, g.classify(m, err)
 }
 
+// Attachable reports whether the worker owning the sandbox keeps its
+// tagged commands (vm.Attacher).
+func (g *Guests) Attachable(ctx context.Context, id string) error {
+	m, err := g.owner(ctx, id)
+	if err != nil {
+		return err
+	}
+	return g.classify(m, m.api.Attachable(ctx, id))
+}
+
 // Attach re-attaches to a tagged command (vm.Attacher) on the worker owning
 // the sandbox.
 func (g *Guests) Attach(ctx context.Context, id string, attachment vm.Attachment, stdout, stderr io.Writer) (int, error) {

@@ -209,7 +209,9 @@ only in the daemon process:
 - Open connections through the gateway: envd and guest-port streams, a
   untagged strict `Run` (the guest agent then kills that command's process group;
   a tagged one keeps running, see [Re-attachable processes](#re-attachable-processes))
-  and tunnel streams. Streams still open 15 s after the signal are cut.
+  and tunnel streams. A stream that ends within 15 s of the signal ends
+  normally; streams still open after that are cut (a strict process stream
+  first ends with the error `unavailable`).
 - Tunnel leases ([memory-only](compatibility.md#raw-guest-tcp-tunnels)): mint new ones.
 - The guest console that the logs API serves: adopted VMs answer `501`
   until they are paused and resumed or replaced. With `-fc-console-log` the
@@ -230,8 +232,11 @@ whatever happens to the vsock connection. Closing that connection only
 detaches a tagged process; the daemon cancels one explicitly, with an
 in-band cancel frame, when the client cancels its stream. A daemon
 restart with `-fc-keep-guests` therefore keeps both the VM and its tagged processes, and the
-client re-attaches through `process.Process/Connect`. Untagged processes
-are still killed when their connection closes. The feature needs the
+client re-attaches through `process.Process/Connect`. A newer attach to the
+same tag takes the process over: the agent ends the older connection with
+a `replaced` result, which the daemon reports as `aborted` and which never
+tears the sandbox down. Untagged processes are still killed when their
+connection closes. The feature needs the
 guest agent of this release (`attach` feature); an image built before it
 refuses tagged processes, so rebuild the images to use it.
 

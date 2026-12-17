@@ -345,6 +345,14 @@ func (c *Client) Run(ctx context.Context, id string, cmd vm.Command, stdout, std
 // command as soon as the gateway's stream to it dropped.
 var errRemoteAttach = fmt.Errorf("%w: enrolled workers do not keep tagged commands", vm.ErrAttachUnsupported)
 
+// Attachable always fails: see errRemoteAttach.
+func (c *Client) Attachable(_ context.Context, id string) error {
+	if err := c.checkVM(id); err != nil {
+		return err
+	}
+	return fmt.Errorf("worker %s: %w", c.id, errRemoteAttach)
+}
+
 // Attach always fails: see errRemoteAttach.
 func (c *Client) Attach(_ context.Context, id string, _ vm.Attachment, _, _ io.Writer) (int, error) {
 	if err := c.checkVM(id); err != nil {
