@@ -25,7 +25,7 @@ func TestUnsupportedFeaturesAreRefused(t *testing.T) {
 		{http.MethodPost, "/sandboxes/" + id + "/pause", map[string]any{}, refusePause},
 		{http.MethodPost, "/sandboxes/" + id + "/resume", map[string]any{}, refusePause},
 		{http.MethodPost, "/v2/sandboxes", json.RawMessage(`{"templateID":"base","autoPause":true}`), "autoPause (pause and resume) is not supported"},
-		{http.MethodPost, "/v2/sandboxes", json.RawMessage(`{"templateID":"base","autoResume":{"enabled":true}}`), "autoResume is not supported"},
+		{http.MethodPost, "/v2/sandboxes", json.RawMessage(`{"templateID":"base","autoResume":{"enabled":true}}`), "autoResume (pause and resume) is not supported"},
 		{http.MethodPost, "/sandboxes/" + id + "/snapshots", map[string]any{}, refuseSnapshots},
 		{http.MethodGet, "/snapshots", nil, refuseSnapshots},
 		{http.MethodDelete, "/templates/snap-1", nil, refuseTemplateDelete},

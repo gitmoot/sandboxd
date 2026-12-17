@@ -44,11 +44,6 @@ def test_filesystem_only_pause_is_refused(sandbox):
             lambda: Sandbox.create(lifecycle={"on_timeout": {"action": "pause", "keep_memory": False}}))
 
 
-def test_auto_resume_is_refused():
-    refused(SandboxException, "autoResume is not supported",
-            lambda: Sandbox.create(lifecycle={"on_timeout": "pause", "auto_resume": True}))
-
-
 def test_reboot_resume_is_refused():
     paused = Sandbox.create(timeout=120)
     try:

@@ -42,7 +42,7 @@ func TestConcurrentReservationsGetExclusiveSlots(t *testing.T) {
 	for i := range cap(results) {
 		go func(id string) {
 			<-start
-			slot, err := ledger.Reserve(ctx, slotRow(id), len(slots), slots)
+			slot, err := ledger.Reserve(ctx, slotRow(id), len(slots), false, slots)
 			results <- result{id, slot, err}
 		}("vm-" + strconv.Itoa(i))
 	}
@@ -82,25 +82,25 @@ func TestSlotIsHeldUntilGoneNeverOnUnknown(t *testing.T) {
 	ctx := context.Background()
 	ledger := openLedger(t)
 	slots := []string{"slot-1", "slot-2"}
-	first, err := ledger.Reserve(ctx, slotRow("a"), 2, slots)
+	first, err := ledger.Reserve(ctx, slotRow("a"), 2, false, slots)
 	if err != nil || first != "slot-1" {
 		t.Fatalf("first reservation: %q %v", first, err)
 	}
 	if err := ledger.SetState(ctx, "a", "unknown"); err != nil {
 		t.Fatal(err)
 	}
-	second, err := ledger.Reserve(ctx, slotRow("b"), 2, slots)
+	second, err := ledger.Reserve(ctx, slotRow("b"), 2, false, slots)
 	if err != nil || second != "slot-2" {
 		t.Fatalf("reused a slot whose guest may still exist: %q %v", second, err)
 	}
-	if _, err := ledger.Reserve(ctx, slotRow("c"), 2, slots); !errors.Is(err, ErrCapacity) {
+	if _, err := ledger.Reserve(ctx, slotRow("c"), 2, false, slots); !errors.Is(err, ErrCapacity) {
 		t.Fatalf("admitted a guest with every slot held: %v", err)
 	}
 	// Capacity may be lower than the slot count, never higher.
 	if err := ledger.SetState(ctx, "b", "gone"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := ledger.Reserve(ctx, slotRow("c"), 1, slots); !errors.Is(err, ErrCapacity) {
+	if _, err := ledger.Reserve(ctx, slotRow("c"), 1, false, slots); !errors.Is(err, ErrCapacity) {
 		t.Fatalf("exceeded max VMs: %v", err)
 	}
 	if err := ledger.SetState(ctx, "a", "gone"); err != nil {
@@ -109,13 +109,13 @@ func TestSlotIsHeldUntilGoneNeverOnUnknown(t *testing.T) {
 	if err := ledger.SetState(ctx, "a", "running"); err != nil {
 		t.Fatal(err)
 	}
-	third, err := ledger.Reserve(ctx, slotRow("c"), 2, slots)
+	third, err := ledger.Reserve(ctx, slotRow("c"), 2, false, slots)
 	if err != nil || third != "slot-1" {
 		t.Fatalf("slot proved gone was not reusable: %q %v", third, err)
 	}
 	// A configured slot list that no longer names a live row's slot still
 	// counts that row toward capacity.
-	if _, err := ledger.Reserve(ctx, slotRow("d"), 1, []string{"slot-2"}); !errors.Is(err, ErrCapacity) {
+	if _, err := ledger.Reserve(ctx, slotRow("d"), 1, false, []string{"slot-2"}); !errors.Is(err, ErrCapacity) {
 		t.Fatalf("ignored a live row on a removed slot: %v", err)
 	}
 }
@@ -162,14 +162,43 @@ func TestPreSlotLedgerRefusesAdmissionUntilLegacyRowsAreGone(t *testing.T) {
 		if err := ledger.SetState(ctx, "live", state); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := ledger.Reserve(ctx, slotRow("new"), 2, slots); !errors.Is(err, ErrLegacySlot) {
+		if _, err := ledger.Reserve(ctx, slotRow("new"), 2, false, slots); !errors.Is(err, ErrLegacySlot) {
 			t.Fatalf("admitted beside a %s legacy guest: %v", state, err)
 		}
 	}
 	if err := ledger.SetState(ctx, "live", "gone"); err != nil {
 		t.Fatal(err)
 	}
-	if slot, err := ledger.Reserve(ctx, slotRow("new"), 2, slots); err != nil || slot != "slot-1" {
+	if slot, err := ledger.Reserve(ctx, slotRow("new"), 2, false, slots); err != nil || slot != "slot-1" {
 		t.Fatalf("legacy rows proved gone still block admission: %q %v", slot, err)
+	}
+}
+
+// With pausedApart a paused sandbox keeps its slot but leaves the running
+// cap; without it a paused sandbox counts as running, as it always has.
+func TestPausedApartKeepsSlotsLeavesRunningCap(t *testing.T) {
+	ctx := context.Background()
+	ledger := openLedger(t)
+	slots := []string{"slot-1", "slot-2"}
+	if slot, err := ledger.Reserve(ctx, slotRow("a"), 1, true, slots); err != nil || slot != "slot-1" {
+		t.Fatalf("first reservation: %q %v", slot, err)
+	}
+	if _, err := ledger.Reserve(ctx, slotRow("b"), 1, true, slots); !errors.Is(err, ErrCapacity) {
+		t.Fatalf("a running sandbox past -max-vms: %v", err)
+	}
+	if err := ledger.SetState(ctx, "a", "paused"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ledger.Reserve(ctx, slotRow("b"), 1, false, slots); !errors.Is(err, ErrCapacity) {
+		t.Fatalf("a paused sandbox left the running cap without pausedApart: %v", err)
+	}
+	if slot, err := ledger.Reserve(ctx, slotRow("b"), 1, true, slots); err != nil || slot != "slot-2" {
+		t.Fatalf("beside a paused sandbox: %q %v", slot, err)
+	}
+	if err := ledger.SetState(ctx, "b", "paused"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ledger.Reserve(ctx, slotRow("c"), 1, true, slots); !errors.Is(err, ErrCapacity) {
+		t.Fatalf("reserved with every slot held by a paused sandbox: %v", err)
 	}
 }

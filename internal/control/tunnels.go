@@ -223,6 +223,25 @@ func (s *Service) revokeSandboxTunnels(id string) {
 	}
 }
 
+// endTunnelStreams closes sandbox id's open tunnel streams, including
+// pending dials, but keeps its leases: a sandbox being paused drops its
+// connections, and its leases reach it again once it resumes.
+func (s *Service) endTunnelStreams(id string) {
+	s.tunnels.mu.Lock()
+	defer s.tunnels.mu.Unlock()
+	for _, l := range s.tunnels.byID {
+		if l.SandboxID != id {
+			continue
+		}
+		for session := range l.sessions {
+			session.cancel()
+			if session.conn != nil {
+				_ = session.conn.Close()
+			}
+		}
+	}
+}
+
 func (s *Service) capTunnelLeases(id string, ends time.Time) {
 	s.tunnels.mu.Lock()
 	defer s.tunnels.mu.Unlock()
@@ -244,7 +263,9 @@ func (s *Service) closeTunnels() {
 }
 
 // OpenTunnel authenticates the lease before consulting the worker. Registration
-// precedes dialing, so revoke cannot miss an in-flight connection.
+// precedes dialing, so revoke cannot miss an in-flight connection. A lease
+// of a paused sandbox is answered paused (*envd.Refusal), or resumes a
+// sandbox created with autoResume first.
 func (s *Service) OpenTunnel(ctx context.Context, id string, port int, token string) (envd.TunnelConn, error) {
 	hash := sha256.Sum256([]byte(token))
 	s.tunnels.mu.Lock()
@@ -254,7 +275,14 @@ func (s *Service) OpenTunnel(ctx context.Context, id string, port int, token str
 	if !valid {
 		return nil, envd.ErrTunnelUnauthorized
 	}
-	if _, _, err := s.live(ctx, id); err != nil {
+	if _, _, err := s.live(ctx, id); errors.Is(err, errPaused) {
+		if err := s.pausedAccess(ctx, id, s.envdToken(id), true); err != nil {
+			if errors.Is(err, envd.ErrNotPaused) {
+				return nil, envd.ErrTunnelUnauthorized
+			}
+			return nil, err
+		}
+	} else if err != nil {
 		return nil, envd.ErrTunnelUnauthorized
 	}
 	s.mu.Lock()

@@ -66,6 +66,7 @@ func run(ctx context.Context, args []string) (runErr error) {
 	relayListen := flags.String("model-relay-listen", "", "optional <first slot gateway>:<port> listener for the fixed mTLS model gateway relay")
 	relayTarget := flags.String("model-relay-target", "", "loopback endpoint of a fixed SSH reverse tunnel")
 	maxVMs := flags.Int("max-vms", 0, "maximum concurrent VMs; zero means one per slot (apple, never more than the slots) or 2 (firecracker)")
+	maxPaused := flags.Int("max-paused", 0, "paused e2b sandboxes kept apart from -max-vms, in slots of their own (firecracker gateway only; max-vms + max-paused at most 64); zero counts a paused sandbox against -max-vms")
 	maxTTL := flags.Duration("max-ttl", time.Hour, "maximum per-job lifetime")
 	var enrolls enrollFlags
 	flags.Var(&enrolls, "enroll", "repeatable remote worker the gateway also schedules onto: id=<worker-id>,url=<https worker API URL>,key-file=<0600 per-worker key file>")
@@ -121,6 +122,9 @@ func run(ctx context.Context, args []string) (runErr error) {
 	if !local && len(enrolls) == 0 {
 		return fmt.Errorf("the none driver runs no VMs; it needs at least one -enroll worker")
 	}
+	if *maxPaused < 0 || *maxPaused != 0 && (*driverName != "firecracker" || workerMode) {
+		return fmt.Errorf("max-paused applies only to a firecracker gateway's local driver, and may not be negative")
+	}
 	var slotNames []string
 	switch *driverName {
 	case "apple":
@@ -150,7 +154,11 @@ func run(ctx context.Context, args []string) (runErr error) {
 		if *maxVMs < 1 || *maxVMs > 64 {
 			return fmt.Errorf("max-vms must be between 1 and 64 for the firecracker driver")
 		}
-		slotNames = vm.FirecrackerSlotNames(*maxVMs)
+		if *maxVMs+*maxPaused > 64 {
+			return fmt.Errorf("max-vms plus max-paused must be at most 64 for the firecracker driver")
+		}
+		// A paused sandbox keeps its slot network: -max-paused adds slots.
+		slotNames = vm.FirecrackerSlotNames(*maxVMs + *maxPaused)
 	case "none":
 		if len(slots) != 0 || *pinImage != "" || *pfSocket != "" || *relayListen != "" || *relayTarget != "" || *maxVMs != 0 {
 			return fmt.Errorf("the none driver runs no VMs: slot, pin-image, pf-socket, model-relay and max-vms flags do not apply")
@@ -294,7 +302,7 @@ func run(ctx context.Context, args []string) (runErr error) {
 		if driver != nil {
 			local = driver
 			cfg.TemplateID, cfg.Image, cfg.WorkerID = *template, *image, *workerID
-			cfg.CPUs, cfg.MemoryMiB, cfg.MaxVMs, cfg.Slots = *cpus, *memory, *maxVMs, slotNames
+			cfg.CPUs, cfg.MemoryMiB, cfg.MaxVMs, cfg.Slots, cfg.MaxPaused = *cpus, *memory, *maxVMs, slotNames, *maxPaused
 			cfg.Arch, cfg.DriverName = driverArch(*driverName), *driverName
 		}
 		service, err := control.Open(ctx, *database, local, cfg)

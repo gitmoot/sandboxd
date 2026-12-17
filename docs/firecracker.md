@@ -528,7 +528,17 @@ Every VMM starts with an API socket for this.
 - **Paused.** Nothing of the VM runs: no VMM, no slirp/NAT process, no
   network namespace, no host RAM. It keeps its jail, disks, UIDs, record
   and network slot, and the gateway counts it against `-max-vms` until it
-  is resumed, killed or its `-pause-retention` (default 24 h) lapses. Its
+  is resumed, killed or its `-pause-retention` (default 24 h) lapses. With
+  `-max-paused N` (default 0: as described) the daemon has `-max-vms` plus
+  `N` slots (at most 64 together) and a paused sandbox counts against `N`
+  instead of `-max-vms`, so it no longer takes a running sandbox's place.
+  A pause with `N` sandboxes paused already answers `409`
+  (`X-Sandboxd-Refusal: paused-capacity`) and the sandbox keeps running;
+  an auto-pause that comes due then is skipped and the sandbox is
+  destroyed at its end time like one without `autoPause`. A resume (or an
+  auto-resume wake) admits against `-max-vms` and answers `409`
+  (`capacity`) when that many run. A sandbox being paused or resumed
+  counts against both. Its
   disk use is its home disk plus the memory file (the guest's memory size).
   Paused VMs survive daemon restarts, clean ones included: startup cleanup
   and shutdown keep them. Without `-fc-keep-guests` a clean shutdown

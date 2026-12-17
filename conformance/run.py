@@ -108,6 +108,7 @@ OPERATIONS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
     ("Control plane", "sandbox logs (`/v2/sandboxes/{id}/logs`, sandboxd tests)", ("sandboxd/logs",)),
     ("Control plane", "pause, resume, snapshots", ("snapshot", "snapshot_api", "snapshot_filesystem_only", "api/snapshot", "on_resume_request")),
     ("Control plane", "lifecycle options (autoPause, onTimeout)", ("lifecycle_request", "lifecycle_payload")),
+    ("Control plane", "autoResume wakes a paused sandbox on a command (sandboxd tests)", ("sandboxd/auto_resume",)),
     ("Control plane", "`fork`", ("fork",)),
     ("Control plane", "network, internet access, egress proxy", ("network", "network_transform", "internet_access", "egress_proxy")),
     ("Control plane", "IAM", ("iam",)),
