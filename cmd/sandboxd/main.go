@@ -254,7 +254,9 @@ func run(ctx context.Context, args []string) (runErr error) {
 		defer func() {
 			cleanupCtx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 			defer cancel()
-			runErr = errors.Join(runErr, shutdown(cleanupCtx))
+			// Only a clean exit keeps guests: a lost isolation boundary
+			// or any other failure still destroys them.
+			runErr = errors.Join(runErr, shutdown(cleanupCtx, *fc.keepGuests && runErr == nil))
 		}()
 		driver = firecracker
 		// Volumes exist only on a gateway (worker mode refuses the flags).
@@ -397,8 +399,12 @@ func run(ctx context.Context, args []string) (runErr error) {
 	case <-ctx.Done():
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
+		// A stream still open after the grace period (a long exec, a port
+		// stream) is cut; that is still a clean exit, which -fc-keep-guests
+		// needs to keep its guests.
 		if err := server.Shutdown(shutdownCtx); err != nil {
-			return err
+			log.Printf("closing connections still open after 15 s: %v", err)
+			return server.Close()
 		}
 		return nil
 	}

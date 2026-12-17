@@ -19,10 +19,12 @@ const fcClaimDir = "/run/sandboxd-fc"
 // startFirecracker claims the instance, then arms the host firewall before
 // any guest work. Guests that survived a daemon kill keep running behind the
 // table, which outlives the daemon. The returned shutdown destroys every
-// guest, then removes the table and the claim. cpus and memoryMiB are the
+// guest, then removes the table and the claim; with keep it only stops
+// snapshot builds and leaves guests, table and claim for the next start
+// (-fc-keep-guests on a clean exit). cpus and memoryMiB are the
 // VM shape this host serves (-cpus, -memory-mib), templateShapes the further
 // shapes registered templates give its VMs.
-func startFirecracker(ctx context.Context, f firecrackerFlags, images, slots []string, cpus, memoryMiB int, templateShapes []vm.Shape) (isolatedDriver, func(context.Context) error, error) {
+func startFirecracker(ctx context.Context, f firecrackerFlags, images, slots []string, cpus, memoryMiB int, templateShapes []vm.Shape) (isolatedDriver, func(context.Context, bool) error, error) {
 	binary := *f.firecracker
 	if binary == "" {
 		binary = filepath.Join(*f.root, "bin", "firecracker")
@@ -69,9 +71,16 @@ func startFirecracker(ctx context.Context, f firecrackerFlags, images, slots []s
 		defer close(eventsDone)
 		driver.WatchFirewallEvents(eventsCtx)
 	}()
-	shutdown := func(ctx context.Context) error {
+	shutdown := func(ctx context.Context, keep bool) error {
 		stopEvents()
 		<-eventsDone
+		if keep {
+			if err := driver.Detach(ctx); err != nil {
+				return fmt.Errorf("leave Firecracker guests running: %w", err)
+			}
+			log.Printf("left running Firecracker guests and table inet %s for the next start (-fc-keep-guests)", driver.HostTable())
+			return nil
+		}
 		if err := driver.CleanupGuests(ctx); err != nil {
 			return fmt.Errorf("leave firewall armed; guest cleanup failed: %w", err)
 		}

@@ -81,7 +81,8 @@ table re-checked; a second stop in a row (within 10 s of starting) counts as
 a loss. Each per-VM namespace table is checked when it is installed or
 replaced; namespace events are not watched. On a clean shutdown the daemon
 stops the event watch, destroys every guest, then removes the table and the
-cgroup parent.
+cgroup parent. With `-fc-keep-guests` it leaves both, and every guest, in
+place (see [Keeping guests across a restart](#keeping-guests-across-a-restart)).
 
 ### One host port (`-fc-host-port`)
 
@@ -186,6 +187,35 @@ the table. The control plane then keeps the VMs its ledger still owns and
 destroys orphans and partial VMs through `Destroy`, which kills both
 cgroups, deletes the namespace (and with it the tap), and removes the jail
 and the record. `Destroy` is idempotent from any partial state.
+
+### Keeping guests across a restart
+
+`-fc-keep-guests` (off by default) makes a clean shutdown (SIGTERM or
+SIGINT, as `systemctl restart` sends) leave guests the way a crash does: it
+stops the event watch and any template snapshot build, then exits without
+destroying a VM, removing the table or the cgroup parent. The next start
+re-arms the table, and the control plane keeps every running sandbox whose
+ledger row it still owns, with the same ID, envd token, end time, disks,
+volume and egress policy. Any other exit (a lost isolation boundary, a
+startup failure) still destroys every guest that is not paused.
+
+The VMs keep running while no daemon runs, confined by the table, but
+without the per-second firewall check. A restart still ends what lives
+only in the daemon process:
+
+- Open connections through the gateway: envd and guest-port streams, a
+  strict `Run` (the guest agent then kills that command's process group)
+  and tunnel streams. Streams still open 15 s after the signal are cut.
+- Tunnel leases ([memory-only](compatibility.md#raw-guest-tcp-tunnels)): mint new ones.
+- The guest console that the logs API serves: adopted VMs answer `501`
+  until they are paused and resumed or replaced. With `-fc-console-log` the
+  console keeps going to `<jail>/console.log`.
+- A create or resume still running when the process exits: it is
+  reconciled away on the next start (drain first to avoid that).
+
+Keep the same `-fc-root`, `-fc-uid-base`, `-max-vms` and template images
+across the restart: a VM whose slot, UIDs or image no longer match is
+destroyed on the next start.
 
 ## Volumes
 
@@ -498,8 +528,9 @@ Every VMM starts with an API socket for this.
   is resumed, killed or its `-pause-retention` (default 24 h) lapses. Its
   disk use is its home disk plus the memory file (the guest's memory size).
   Paused VMs survive daemon restarts, clean ones included: startup cleanup
-  and shutdown keep them. A clean shutdown destroys every guest that is
-  not paused, those with `autoPause` included: once the gateway starts
+  and shutdown keep them. Without `-fc-keep-guests` a clean shutdown
+  destroys every guest that is not paused, those with `autoPause`
+  included: once the gateway starts
   closing it starts no pause or resume, auto-pauses due included, and only
   waits for those already under way.
 - **Resume.** The daemon checks `-fc-memory-floor-mib`, clears what the
@@ -518,7 +549,7 @@ Every VMM starts with an API socket for this.
   record intact.
 - **Network namespace.** E2B keeps a paused sandbox's network. sandboxd
   rebuilds it instead: the namespace, its slirp/NAT process and their host
-  tables go with the VMM on pause (a clean shutdown removes the host
+  tables go with the VMM on pause (a clean shutdown may remove the host
   tables, so nothing may outlive the VMM) and come back identical on
   resume. Connections open across a pause end; the guest's
   addresses, slot and egress policy are unchanged.

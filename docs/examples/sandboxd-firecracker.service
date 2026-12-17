@@ -31,7 +31,7 @@ ExecStart=/usr/local/bin/sandboxd -driver firecracker -max-vms 2 \
   -fc-host-port 8443 \
   -cpus 2 -memory-mib 2048
 # The driver destroys every guest and removes its nftables table and cgroup
-# parent on SIGTERM; allow for two VMs.
+# parent on SIGTERM (unless -fc-keep-guests); allow for two VMs.
 KillMode=mixed
 TimeoutStopSec=90
 Restart=on-failure
