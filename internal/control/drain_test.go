@@ -2,6 +2,7 @@ package control
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -73,4 +74,44 @@ func TestDrainRefusesE2BCreateAndResumeButServesTheRest(t *testing.T) {
 	expectStatus(t, s, http.MethodPost, "/sandboxes/"+running+"/pause", nil, http.StatusNoContent)
 	expectStatus(t, s, http.MethodDelete, "/sandboxes/"+running, nil, http.StatusNoContent)
 	expectStatus(t, s, http.MethodDelete, "/sandboxes/"+paused, nil, http.StatusNoContent)
+}
+
+// TestRefusalCodesNameTheCause: a client branches on X-Sandboxd-Refusal, so
+// each retryable or definite refusal of a create names its cause: a full
+// instance (capacity), a VM start that failed (launch-failed); the strict
+// bodies keep their historical text.
+func TestRefusalCodesNameTheCause(t *testing.T) {
+	driver := &fakeDriver{instances: make(map[string]vm.Instance)}
+	s := openService(t, driver)
+	expectStatus(t, s, http.MethodPost, "/sandboxes", createBody("job-A", 1), http.StatusCreated)
+	full := request(t, s, http.MethodPost, "/sandboxes", createBody("job-B", 1))
+	if full.Code != http.StatusConflict || full.Header().Get("X-Sandboxd-Refusal") != "capacity" {
+		t.Fatalf("create on a full instance: %d %v %s", full.Code, full.Header(), full.Body.String())
+	}
+
+	failing := &fakeDriver{instances: make(map[string]vm.Instance), createError: errors.New("boot failed")}
+	s = openService(t, failing)
+	got := request(t, s, http.MethodPost, "/sandboxes", createBody("job-C", 1))
+	if got.Code != http.StatusServiceUnavailable || got.Header().Get("X-Sandboxd-Refusal") != "launch-failed" || got.Body.String() != "sandbox state unavailable\n" {
+		t.Fatalf("create whose VM start failed: %d %v %q", got.Code, got.Header(), got.Body.String())
+	}
+}
+
+// TestDrainKeepsResumeAnswersForNonPausedSandboxes: draining refuses only the
+// resume of a paused sandbox; a running one still answers 409, and a failed
+// resume names launch-failed.
+func TestDrainKeepsResumeAnswersForNonPausedSandboxes(t *testing.T) {
+	driver := newPausingDriver()
+	s := openAt(t, filepath.Join(t.TempDir(), "ledger.sqlite"), driver, mixedConfig(e2bBase, 2))
+	running := createE2B(t, s, map[string]any{"templateID": "base"}).ID
+	paused := createE2B(t, s, map[string]any{"templateID": "base"}).ID
+	expectStatus(t, s, http.MethodPost, "/sandboxes/"+paused+"/pause", nil, http.StatusNoContent)
+	driver.resumeError = errors.New("restore failed")
+	got := request(t, s, http.MethodPost, "/sandboxes/"+paused+"/resume", nil)
+	if got.Code != http.StatusServiceUnavailable || got.Header().Get("X-Sandboxd-Refusal") != "launch-failed" {
+		t.Fatalf("failed resume: %d %v", got.Code, got.Header())
+	}
+	s.Drain()
+	expectStatus(t, s, http.MethodPost, "/sandboxes/"+running+"/resume", nil, http.StatusConflict)
+	expectDraining(t, request(t, s, http.MethodPost, "/sandboxes/"+paused+"/resume", nil), "resume of a paused sandbox")
 }

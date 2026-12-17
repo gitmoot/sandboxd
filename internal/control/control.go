@@ -754,11 +754,7 @@ func (s *Service) create(w http.ResponseWriter, r *http.Request) {
 		TemplateID: template.ID, Profile: string(ProfileStrict), Attempt: owner.attempt, Generation: owner.generation,
 		Fence: request.Metadata["daemon_fencing_token"], Started: started, Ends: started.Add(ttl)}
 	if err := s.launch(r.Context(), &row, placement{}); err != nil {
-		var refused *refusal
-		if !errors.As(err, &refused) {
-			refused = stateUnavailable
-		}
-		s.writeRefusal(w, ProfileStrict, refused)
+		s.writeRefusal(w, ProfileStrict, launchRefusal(err))
 		return
 	}
 	response := struct {
