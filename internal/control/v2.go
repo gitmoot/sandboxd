@@ -222,11 +222,7 @@ func (s *Service) createV2(w http.ResponseWriter, r *http.Request) {
 		TemplateID: template.ID, Profile: string(ProfileE2B), Attempt: fence.attempt, Generation: fence.generation,
 		Fence: metadata["daemon_fencing_token"], AutoPause: autoPause, Started: started, Ends: started.Add(ttl)}
 	if err := s.launch(r.Context(), &row, placement{volume: mount, egress: egress, hardened: template.Hardened, autoPause: autoPause}); err != nil {
-		var refused *refusal
-		if !errors.As(err, &refused) {
-			refused = stateUnavailable
-		}
-		s.writeRefusal(w, ProfileE2B, refused)
+		s.writeRefusal(w, ProfileE2B, launchRefusal(err))
 		return
 	}
 	// envd is the guest's entrypoint; until its /init the sandbox has
@@ -248,7 +244,7 @@ func (s *Service) createV2(w http.ResponseWriter, r *http.Request) {
 		if abortErr != nil {
 			log.Printf("sandbox %s: destroy after failed start: %v", id, abortErr)
 		}
-		s.fail(w, ProfileE2B, http.StatusServiceUnavailable, message)
+		s.writeRefusal(w, ProfileE2B, &refusal{status: http.StatusServiceUnavailable, message: message, code: refusalLaunchFailed})
 		return
 	}
 	jsonResponse(w, http.StatusCreated, s.e2bResponse(row))

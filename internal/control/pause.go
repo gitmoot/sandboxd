@@ -201,12 +201,7 @@ func (s *Service) resumeSandbox(w http.ResponseWriter, r *http.Request, id strin
 	s.mu.Lock()
 	if s.closing {
 		s.mu.Unlock()
-		s.fail(w, ProfileE2B, http.StatusServiceUnavailable, "service closing")
-		return
-	}
-	if s.draining {
-		s.mu.Unlock()
-		s.writeRefusal(w, ProfileE2B, errDraining)
+		s.writeRefusal(w, ProfileE2B, &refusal{status: http.StatusServiceUnavailable, message: "service closing", code: refusalServiceClosing})
 		return
 	}
 	row, err := s.ledger.Get(r.Context(), id)
@@ -222,6 +217,13 @@ func (s *Service) resumeSandbox(w http.ResponseWriter, r *http.Request, id strin
 	case row.State != "paused" || s.busy[id] != nil:
 		s.mu.Unlock()
 		s.fail(w, ProfileE2B, http.StatusConflict, fmt.Sprintf("sandbox %q is being paused or resumed", id))
+		return
+	}
+	// Only the resume of a paused sandbox is refused while draining; the
+	// answers above stay what they are outside drain mode.
+	if s.draining {
+		s.mu.Unlock()
+		s.writeRefusal(w, ProfileE2B, errDraining)
 		return
 	}
 	if err := s.setState(r.Context(), id, "resuming"); err != nil {
@@ -252,7 +254,7 @@ func (s *Service) resumeSandbox(w http.ResponseWriter, r *http.Request, id strin
 		case errors.Is(resumeErr, vm.ErrNotPaused):
 			s.fail(w, ProfileE2B, http.StatusConflict, fmt.Sprintf("sandbox %q is not paused", id))
 		default:
-			s.fail(w, ProfileE2B, http.StatusServiceUnavailable, "sandbox resume failed")
+			s.writeRefusal(w, ProfileE2B, &refusal{status: http.StatusServiceUnavailable, message: "sandbox resume failed", code: refusalLaunchFailed})
 		}
 		return
 	}
@@ -264,7 +266,7 @@ func (s *Service) resumeSandbox(w http.ResponseWriter, r *http.Request, id strin
 	if err != nil || !running {
 		// The row stays resuming and settled: reconciliation destroys the VM.
 		log.Printf("sandbox %s: record resume: %v (row moved: %t)", id, err, !running)
-		s.fail(w, ProfileE2B, http.StatusServiceUnavailable, "sandbox state unavailable")
+		s.writeRefusal(w, ProfileE2B, stateUnavailable)
 		return
 	}
 	s.indexSigner(id)

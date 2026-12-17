@@ -83,7 +83,21 @@ With a local driver that can pause (Firecracker, see [docs/firecracker.md](firec
 
 While draining, every route that starts a sandbox answers `503` with `X-Sandboxd-Refusal: draining` and `Retry-After: 30`. These routes are `POST /sandboxes` (strict), `POST /v2/sandboxes`, and the resume of a paused sandbox (`POST /sandboxes/{id}/resume`, or `POST /v2/sandboxes/{id}/connect` on a paused sandbox). The body is the profile's error shape: plain text `draining: sandboxd is restarting; retry later` for gitmoot-strict, and `{"code":503,"message":"draining: sandboxd is restarting; retry later"}` for e2b. The refusal is decided under the admission lock before any ledger row, reservation or VM exists, so a refused create started nothing. Every other route works as usual: running sandboxes keep their envd, ports, tunnels, timeouts, pause and kill.
 
-The other retryable `503`s of these routes carry `X-Sandboxd-Refusal` too: `memory-floor` (the worker is below its memory floor) and `state-unavailable` (the ledger could not be read or written). A client tells them apart by the header, never by text.
+Only the resume of a paused sandbox is refused: resuming a running sandbox, or one being paused or resumed, still answers `409` while draining.
+
+The other refusals of these routes name their cause in `X-Sandboxd-Refusal` too. A client tells them apart by the header, never by the message text:
+
+| Value | Status | Meaning | Retry? |
+| --- | --- | --- | --- |
+| `draining` | `503` | the gateway is about to restart; nothing was started | yes, after `Retry-After` |
+| `capacity` | `409` | every compatible worker is full (`sandbox capacity exhausted`), counting a slot held for a few seconds after a failed start | yes |
+| `memory-floor` | `503` | the worker host is below its memory floor; no VM was started | yes |
+| `worker-unavailable` | `503` | no compatible worker is online, or a local-only sandbox (volume, egress policy) needs the unavailable local worker | yes |
+| `launch-failed` | `503` | the VM, its envd, the template's readiness or a resume failed; the sandbox is gone or being reconciled away | yes, as a new attempt |
+| `state-unavailable` | `503` | the ledger could not be read or written | yes |
+| `service-closing` | `503` | the gateway is shutting down (resume) | after the restart |
+
+Other `409`s, such as `sandbox owner conflict: stale or duplicate job attempt` or a volume in use, carry no header: retrying the same request cannot succeed.
 
 ### Not supported
 
