@@ -40,11 +40,12 @@ the logs routes, which neither SDK's `Sandbox` calls, or sandboxd's refusals.
 | Control plane | sandbox logs (`/v2/sandboxes/{id}/logs`, sandboxd tests) | ✅ 1/1 | ✅ 1/1 | — | — | — |
 | Control plane | pause, resume, snapshots | 🟡 6/28 | 🟡 7/23 (+8 offline) | — | — | — |
 | Control plane | lifecycle options (autoPause, onTimeout) | — | 🟡 1/12 (+13 offline) | — | — | — |
+| Control plane | autoResume wakes a paused sandbox on a command (sandboxd tests) | ✅ 1/1 | ✅ 1/1 | — | — | — |
 | Control plane | `fork` | 🟡 2/8 | 🟡 1/4 | — | — | — |
 | Control plane | network, internet access, egress proxy | ❌ 0/28 (+2 offline) | ❌ 0/33 (+27 offline) | — | — | — |
 | Control plane | IAM | — | ❌ 0/6 (+11 offline) | — | — | — |
 | Control plane | client config and request plumbing | ❌ 0/2 (+6 offline) | ❌ 0/11 (+58 offline) | — | — | — |
-| Control plane | unsupported features refused with 501 (sandboxd tests) | ✅ 10/10 | ✅ 9/9 | — | — | — |
+| Control plane | unsupported features refused with 501 (sandboxd tests) | ✅ 9/9 | ✅ 8/8 | — | — | — |
 | Commands | `commands.run` | ✅ 13/13 | ✅ 6/6 (+13 offline) | — | — | — |
 | Commands | `commands.run` envs | ✅ 8/8 | ✅ 3/3 | — | — | — |
 | Commands | `commands.connect` | ✅ 4/4 | ✅ 2/2 | — | — | — |
