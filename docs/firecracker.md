@@ -196,8 +196,11 @@ stops the event watch and any template snapshot build, then exits without
 destroying a VM, removing the table or the cgroup parent. The next start
 re-arms the table, and the control plane keeps every running sandbox whose
 ledger row it still owns, with the same ID, envd token, end time, disks,
-volume and egress policy. Any other exit (a lost isolation boundary, a
-startup failure) still destroys every guest that is not paused.
+volume and egress policy. Before it leaves them it checks the host table
+once more: a table changed or missing at that point (a loss during the
+shutdown grace period, when nothing watches it any more) destroys the
+guests as without the flag. Any other exit (a lost isolation boundary, a
+startup failure) also destroys every guest that is not paused.
 
 The VMs keep running while no daemon runs, confined by the table, but
 without the per-second firewall check. A restart still ends what lives

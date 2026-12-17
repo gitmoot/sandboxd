@@ -702,7 +702,8 @@ func (d *FirecrackerDriver) Disarm(ctx context.Context) error {
 // build's VM) and leaves everything else: running and paused VMs, the host
 // table, the cgroup parent and the claim stay as a daemon kill leaves them,
 // for the next start's Arm and the control plane's reconciliation to take
-// back. Only the exiting daemon calls it, after its last guest operation.
+// back. The exiting daemon calls it; a guest operation still under way then
+// ends with the process, as after a crash.
 func (d *FirecrackerDriver) Detach(ctx context.Context) error {
 	return d.stopBuilds(ctx)
 }

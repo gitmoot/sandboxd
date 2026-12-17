@@ -254,9 +254,9 @@ func run(ctx context.Context, args []string) (runErr error) {
 		defer func() {
 			cleanupCtx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 			defer cancel()
-			// Only a clean exit keeps guests: a lost isolation boundary
-			// or any other failure still destroys them.
-			runErr = errors.Join(runErr, shutdown(cleanupCtx, *fc.keepGuests && runErr == nil))
+			// Only a clean exit may keep guests (-fc-keep-guests): a lost
+			// isolation boundary or any other failure destroys them.
+			runErr = errors.Join(runErr, shutdown(cleanupCtx, runErr == nil))
 		}()
 		driver = firecracker
 		// Volumes exist only on a gateway (worker mode refuses the flags).

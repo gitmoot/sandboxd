@@ -378,7 +378,8 @@ func (s *Service) reconcile(ctx context.Context, m *member) error {
 			case autoPause && s.closing:
 				// Close admits no lifecycle work from any reconcile caller:
 				// the row stays running, and a clean shutdown removes the
-				// guest like any other one not paused.
+				// guest like any other one not paused (with -fc-keep-guests
+				// it is kept, and the next start's reconcile pauses it).
 			case autoPause:
 				if err := s.setState(ctx, row.ID, "pausing"); err != nil {
 					s.mu.Unlock()
