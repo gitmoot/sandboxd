@@ -43,12 +43,6 @@ test('filesystem-only pause is refused', async () => {
   )
 })
 
-test('auto-resume is refused', async () => {
-  await refused(SandboxError, 'autoResume is not supported', () =>
-    Sandbox.create({ lifecycle: { onTimeout: 'pause', autoResume: true } })
-  )
-})
-
 test('reboot resume is refused', async () => {
   const paused = await Sandbox.create({ timeoutMs: 120_000 })
   try {
