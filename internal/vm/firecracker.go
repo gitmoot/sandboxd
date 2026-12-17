@@ -1449,6 +1449,19 @@ func (d *FirecrackerDriver) Run(ctx context.Context, id string, command Command,
 			return 0, err
 		}
 	}
+	request := guestagent.Request{Args: command.Args, Dir: command.Dir, Env: command.Env, Tag: command.Tag}
+	return d.streamAgent(ctx, id, func(ctx context.Context, conn net.Conn) (int, error) {
+		return guestagent.Exec(ctx, conn, request, stdout, stderr, command.OnStart)
+	})
+}
+
+// streamAgent runs one command stream (an exec or an attach) on its own
+// agent connection to VM id, under the firewall monitor for the whole
+// stream: a firewall loss destroys the VM and cuts the stream. A tagged
+// command's refusal (guestagent.TaggedRefusal, e.g. ErrReplaced) is returned
+// even when ctx ended meanwhile: the guest kept its commands, and a caller
+// must not take the stream for a cancelled one.
+func (d *FirecrackerDriver) streamAgent(ctx context.Context, id string, stream func(context.Context, net.Conn) (int, error)) (int, error) {
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	conn, err := d.dialAgent(runCtx, id)
@@ -1461,8 +1474,11 @@ func (d *FirecrackerDriver) Run(ctx context.Context, id string, command Command,
 		failed <- err
 		cancel()
 	})
-	code, err := guestagent.Exec(runCtx, conn, guestagent.Request{Args: command.Args, Dir: command.Dir, Env: command.Env, Tag: command.Tag}, stdout, stderr, command.OnStart)
+	code, err := stream(runCtx, conn)
 	unwatch()
+	if guestagent.TaggedRefusal(err) {
+		return 0, err
+	}
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		return 0, ctxErr
 	}
@@ -1524,22 +1540,19 @@ func (d *FirecrackerDriver) Attachable(ctx context.Context, id string) error {
 	return d.agentAttaches(ctx, id)
 }
 
-// Attach re-attaches to a tagged command of VM id (Attacher). Cancelling
-// ctx cancels the command unless its cause is guestagent.ErrDetached.
+// Attach re-attaches to a tagged command of VM id (Attacher), under the
+// firewall monitor as Run is. Cancelling ctx cancels the command unless its
+// cause is guestagent.ErrDetached.
 func (d *FirecrackerDriver) Attach(ctx context.Context, id string, attachment Attachment, stdout, stderr io.Writer) (int, error) {
+	if err := d.firewallReady(ctx); err != nil {
+		return 0, fmt.Errorf("firewall is not armed before guest execution: %w", err)
+	}
 	if err := d.Attachable(ctx, id); err != nil {
 		return 0, err
 	}
-	conn, err := d.dialAgent(ctx, id)
-	if err != nil {
-		return 0, err
-	}
-	defer conn.Close()
-	code, err := guestagent.Attach(ctx, conn, attachment.Tag, attachment.StdoutOffset, attachment.StderrOffset, stdout, stderr, attachment.OnStart)
-	if ctxErr := ctx.Err(); ctxErr != nil {
-		return 0, ctxErr
-	}
-	return code, err
+	return d.streamAgent(ctx, id, func(ctx context.Context, conn net.Conn) (int, error) {
+		return guestagent.Attach(ctx, conn, attachment.Tag, attachment.StdoutOffset, attachment.StderrOffset, stdout, stderr, attachment.OnStart)
+	})
 }
 
 // Usage samples the VMM cgroup twice: CPU from usage_usec, memory against

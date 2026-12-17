@@ -182,7 +182,9 @@ type Attachment struct {
 // the caller), its live output and its exit status, as Run does; it
 // replaces a stream attached before, which ends with
 // guestagent.ErrReplaced. ctx ending cancels the command, unless its cause
-// is guestagent.ErrDetached.
+// is guestagent.ErrDetached. A guest's refusal (guestagent.TaggedRefusal,
+// ErrReplaced included) is returned as such even when ctx ended meanwhile,
+// as it is from a tagged Run.
 type Attacher interface {
 	Attachable(ctx context.Context, id string) error
 	Attach(ctx context.Context, id string, attachment Attachment, stdout, stderr io.Writer) (exitCode int, err error)

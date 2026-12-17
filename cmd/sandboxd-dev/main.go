@@ -166,8 +166,7 @@ func run(ctx context.Context, args []string) (runErr error) {
 	case err := <-done:
 		return err
 	case <-ctx.Done():
-		_, err := envd.Shutdown(server, guest, 10*time.Second)
-		return err
+		return envd.Shutdown(server, guest, 10*time.Second)
 	}
 }
 

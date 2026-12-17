@@ -117,6 +117,45 @@ func TestGuestConnectReplacedKeepsSandbox(t *testing.T) {
 	}
 }
 
+// goneWriter is a response whose client went away: every write fails.
+type goneWriter struct{ header http.Header }
+
+func (w *goneWriter) Header() http.Header       { return w.header }
+func (w *goneWriter) Write([]byte) (int, error) { return 0, errors.New("client gone") }
+func (w *goneWriter) WriteHeader(int)           {}
+func (w *goneWriter) Flush()                    {}
+
+// A replaced stream keeps the sandbox even when its output could no longer
+// be written: over its output budget, or with its client gone and its
+// request ended.
+func TestGuestConnectReplacedAfterOutputFailureKeepsSandbox(t *testing.T) {
+	for name, serve := range map[string]func(h *Handler){
+		"over budget": func(h *Handler) {
+			h.MaxOutputBytes = 4
+			w := httptest.NewRecorder()
+			h.ServeHTTP(w, processRequest(context.Background(), "Connect", `{"process":{"tag":"job-1"}}`))
+			if _, end := streamEvents(t, w.Body.Bytes()); !bytes.Contains(end, []byte(`"aborted"`)) {
+				t.Fatalf("over budget: end=%s", end)
+			}
+		},
+		"client gone": func(h *Handler) {
+			ctx, cancel := context.WithCancel(context.Background())
+			cancel()
+			h.ServeHTTP(&goneWriter{header: http.Header{}}, processRequest(ctx, "Connect", `{"process":{"tag":"job-1"}}`))
+		},
+	} {
+		guest := &attachGuestFixture{replaced: true}
+		auth := abortRecorder{calls: make(chan string, 1)}
+		serve(&Handler{Driver: guest, Authorizer: auth, GatewayHost: "mac.private.test"})
+		if guest.got.Tag != "job-1" {
+			t.Fatalf("%s: the stream never reached the guest", name)
+		}
+		if len(auth.calls) != 0 {
+			t.Fatalf("%s: a replaced stream aborted the sandbox", name)
+		}
+	}
+}
+
 func TestGuestConnectReattachesByTagFromOffsets(t *testing.T) {
 	guest := &attachGuestFixture{}
 	auth := abortRecorder{calls: make(chan string, 1)}
@@ -360,15 +399,8 @@ func TestShutdownDrainsBeforeDetaching(t *testing.T) {
 	go call(`{"process":{"cmd":"/bin/sleep"},"tag":"job-1"}`)
 	<-guest.started
 	<-guest.started
-	type result struct {
-		cut bool
-		err error
-	}
-	shutdown := make(chan result, 1)
-	go func() {
-		cut, err := Shutdown(ts.Config, h, 300*time.Millisecond)
-		shutdown <- result{cut, err}
-	}()
+	shutdown := make(chan error, 1)
+	go func() { shutdown <- Shutdown(ts.Config, h, 300*time.Millisecond) }()
 	<-draining
 	close(guest.release)
 	var untagged, tagged []byte
@@ -390,8 +422,8 @@ func TestShutdownDrainsBeforeDetaching(t *testing.T) {
 	if cause := <-guest.causes; cause != guestagent.ErrDetached {
 		t.Fatalf("tagged run ended with cause %v, not a detach", cause)
 	}
-	if r := <-shutdown; !r.cut || r.err != nil {
-		t.Fatalf("Shutdown = %v, %v", r.cut, r.err)
+	if err := <-shutdown; err != nil {
+		t.Fatalf("Shutdown = %v", err)
 	}
 	if len(auth.calls) != 0 {
 		t.Fatal("shutdown aborted a sandbox")
