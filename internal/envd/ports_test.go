@@ -124,7 +124,7 @@ func (f *refusingE2B) DialPort(context.Context, string, int) (net.Conn, error) {
 	return nil, errors.New("guest port unreachable: connection refused")
 }
 
-// A full-duplex request (any guest port request, an envd Connect stream)
+// A full-duplex request (any guest port request, any envd call)
 // whose upstream refuses it gets its 502 and leaves the client's keep-alive
 // connection usable: the unread request body used to make net/http panic on
 // the connection's next read ("invalid concurrent Body.Read call") and drop
@@ -149,15 +149,19 @@ func TestRefusedFullDuplexRequestKeepsConnection(t *testing.T) {
 	requests := []string{
 		fmt.Sprintf("E2b-Sandbox-Port: %d\r\nE2b-Traffic-Access-Token: %s\r\nContent-Type: application/json", exposedPort, e2bTrafficToken),
 		fmt.Sprintf("E2b-Sandbox-Port: %d\r\nX-Access-Token: %s\r\nContent-Type: application/connect+json", EnvdPort, e2bToken),
+		fmt.Sprintf("E2b-Sandbox-Port: %d\r\nX-Access-Token: %s\r\nContent-Type: application/json", EnvdPort, e2bToken),
 	}
-	for i := range 6 {
+	for i := range 9 {
 		body := `{"code":"x = 1; x"}`
 		path := "/execute"
-		if i%2 == 1 {
+		switch i % 3 {
+		case 1:
 			path = "/process.Process/Start"
+		case 2:
+			path = "/files"
 		}
 		_, err := fmt.Fprintf(conn, "POST %s HTTP/1.1\r\nHost: 127.0.0.1\r\nE2b-Sandbox-Id: %s\r\n%s\r\nContent-Length: %d\r\n\r\n%s",
-			path, e2bID, requests[i%2], len(body), body)
+			path, e2bID, requests[i%3], len(body), body)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -173,6 +177,51 @@ func TestRefusedFullDuplexRequestKeepsConnection(t *testing.T) {
 		if response.StatusCode != http.StatusBadGateway {
 			t.Fatalf("request %d: %d", i, response.StatusCode)
 		}
+	}
+}
+
+// envd may start its answer to a plain call (an upload, a unary RPC) while
+// the request body is still being forwarded. net/http by default closes that
+// body when it writes the answer's head, which ended the upstream exchange and
+// cut the answer (gitmoot/stagehand#158).
+func TestEnvdAnswerBeforeBodyEndIsNotCut(t *testing.T) {
+	// Under 256 KiB: net/http leaves a longer unread body alone.
+	const size = 128 << 10
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = http.NewResponseController(w).EnableFullDuplex()
+		_, _ = io.WriteString(w, "head;")
+		_ = http.NewResponseController(w).Flush()
+		n, err := io.Copy(io.Discard, r.Body)
+		_, _ = fmt.Fprintf(w, "read %d, %v", n, err)
+	}))
+	defer upstream.Close()
+	server := httptest.NewServer(Routes(http.NotFoundHandler(), NewProxy(&fakeE2B{upstream: upstream}, "sandboxd.test", "127.0.0.1"), http.NotFoundHandler()))
+	defer server.Close()
+	conn, err := net.Dial("tcp", server.Listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+	_, err = fmt.Fprintf(conn, "POST /files HTTP/1.1\r\nHost: 127.0.0.1\r\nE2b-Sandbox-Id: %s\r\nE2b-Sandbox-Port: %d\r\nX-Access-Token: %s\r\nContent-Type: application/octet-stream\r\nContent-Length: %d\r\n\r\n",
+		e2bID, EnvdPort, e2bToken, size)
+	if err != nil {
+		t.Fatal(err)
+	}
+	half := make([]byte, size/2)
+	if _, err := conn.Write(half); err != nil {
+		t.Fatal(err)
+	}
+	// The second half follows only once the answer has started.
+	response, err := http.ReadResponse(bufio.NewReader(conn), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer response.Body.Close()
+	_, _ = conn.Write(half)
+	answer, err := io.ReadAll(response.Body)
+	if want := fmt.Sprintf("head;read %d, <nil>", size); err != nil || string(answer) != want {
+		t.Fatalf("answer %q, %v; want %q", answer, err, want)
 	}
 }
 

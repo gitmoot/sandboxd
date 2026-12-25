@@ -302,13 +302,11 @@ func (p *Proxy) serve(w http.ResponseWriter, r *http.Request) bool {
 	}
 	ctx := context.WithValue(r.Context(), proxyTarget{}, guestHost(id, EnvdPort))
 	r = r.WithContext(ctx)
-	if strings.HasPrefix(r.Header.Get("Content-Type"), "application/connect") {
-		// Connect client and bidirectional streams read the request while
-		// the response streams.
-		serveFullDuplex(p.proxy, w, r)
-		return true
-	}
-	p.proxy.ServeHTTP(w, r)
+	// Connect streams read the request while the response streams, and envd
+	// may answer any other call while the end of its body is still being
+	// forwarded: outside full-duplex mode net/http closes that body when it
+	// writes the answer's head, which can cut the answer.
+	serveFullDuplex(p.proxy, w, r)
 	return true
 }
 
