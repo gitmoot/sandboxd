@@ -107,6 +107,12 @@ type createV2Request struct {
 // defaultTimeout is the SDKs' default sandbox lifetime in seconds.
 const defaultTimeout = 300
 
+// defaultTTL is the lifetime a create, connect or autoResume wake gives a
+// sandbox when the request names none: defaultTimeout, within MaxTTL.
+func (s *Service) defaultTTL() time.Duration {
+	return min(defaultTimeout*time.Second, s.cfg.MaxTTL.Truncate(time.Second))
+}
+
 func absent(raw json.RawMessage) bool {
 	return len(raw) == 0 || string(raw) == "null"
 }
@@ -192,14 +198,13 @@ func (s *Service) createV2(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, ProfileE2B, http.StatusBadRequest, fmt.Sprintf("template %q uses the %s profile; create it with POST /sandboxes", request.TemplateID, template.Profile))
 		return
 	}
-	seconds := min(int64(defaultTimeout), int64(s.cfg.MaxTTL/time.Second))
+	ttl := s.defaultTTL()
 	if request.Timeout != nil {
-		seconds = *request.Timeout
-	}
-	ttl, ok := s.ttl(seconds)
-	if !ok {
-		s.fail(w, ProfileE2B, http.StatusBadRequest, fmt.Sprintf("timeout must be between 1 and %d seconds", int64(s.cfg.MaxTTL/time.Second)))
-		return
+		var ok bool
+		if ttl, ok = s.ttl(*request.Timeout); !ok {
+			s.fail(w, ProfileE2B, http.StatusBadRequest, fmt.Sprintf("timeout must be between 1 and %d seconds", int64(s.cfg.MaxTTL/time.Second)))
+			return
+		}
 	}
 	// Owner metadata is optional; when present it is the same job fence as
 	// the strict profile's.
@@ -226,9 +231,9 @@ func (s *Service) createV2(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, ProfileE2B, http.StatusBadRequest, err.Error())
 		return
 	}
-	mount, status, reason := s.volumeMount(r.Context(), request.VolumeMounts, template.Hardened)
-	if status != 0 {
-		s.fail(w, ProfileE2B, status, reason)
+	mount, refused := s.volumeMount(r.Context(), request.VolumeMounts, template.Hardened)
+	if refused != nil {
+		s.writeRefusal(w, ProfileE2B, refused)
 		return
 	}
 	idBytes, err := randomHex(16)
@@ -298,7 +303,7 @@ func (s *Service) connect(w http.ResponseWriter, r *http.Request, id string) {
 	}
 	row, m, err := s.present(r.Context(), id)
 	if err != nil {
-		s.fail(w, ProfileE2B, statusFor(err), fmt.Sprintf("sandbox %q unavailable", id))
+		s.writeRefusal(w, ProfileE2B, presentRefusal(err, id))
 		return
 	}
 	if profile := rowProfile(row.Profile); profile != ProfileE2B {
@@ -320,7 +325,7 @@ func (s *Service) connect(w http.ResponseWriter, r *http.Request, id string) {
 			return
 		}
 		if request.Timeout == nil {
-			ttl, _ = s.ttl(min(int64(defaultTimeout), int64(s.cfg.MaxTTL/time.Second)))
+			ttl = s.defaultTTL()
 		}
 		s.resumeSandbox(w, r, id, ttl, nil)
 		return
@@ -331,7 +336,7 @@ func (s *Service) connect(w http.ResponseWriter, r *http.Request, id string) {
 	if request.Timeout != nil {
 		if end := time.Now().UTC().Add(ttl); end.After(row.Ends) {
 			if err := s.extend(r.Context(), id, m, end, true); err != nil {
-				s.fail(w, ProfileE2B, http.StatusServiceUnavailable, "sandbox state unavailable")
+				s.writeRefusal(w, ProfileE2B, stateUnavailable)
 				return
 			}
 		}

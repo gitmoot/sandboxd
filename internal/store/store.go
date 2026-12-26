@@ -199,6 +199,13 @@ func (s *Store) Close() error {
 	return err
 }
 
+// HoldsRunningPlace reports whether a live row in state counts against its
+// worker's maxVMs: every row, or with pausedApart (the gateway's
+// -max-paused) every row but a paused one.
+func HoldsRunningPlace(state string, pausedApart bool) bool {
+	return !pausedApart || state != "paused"
+}
+
 // Reserve serializes capacity, fencing and slot checks with insertion, and
 // returns the exclusive network slot recorded for the new row: the first of
 // slots held by no live row of the same worker or of sharing, other
@@ -254,7 +261,7 @@ func (s *Store) Reserve(ctx context.Context, row Row, maxVMs int, pausedApart bo
 		if worker != row.WorkerID && !slices.Contains(sharing, worker) {
 			continue
 		}
-		if !pausedApart || state != "paused" {
+		if HoldsRunningPlace(state, pausedApart) {
 			active++
 		}
 		occupied[held] = true

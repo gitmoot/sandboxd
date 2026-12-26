@@ -3,6 +3,7 @@ package control
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -95,6 +96,85 @@ func TestRefusalCodesNameTheCause(t *testing.T) {
 	if got.Code != http.StatusServiceUnavailable || got.Header().Get("X-Sandboxd-Refusal") != "launch-failed" || got.Body.String() != "sandbox state unavailable\n" {
 		t.Fatalf("create whose VM start failed: %d %v %q", got.Code, got.Header(), got.Body.String())
 	}
+}
+
+// TestLaunchRefusalAnswers: every error launch returns becomes one status,
+// code and body per profile; the strict bodies keep their historical shape.
+func TestLaunchRefusalAnswers(t *testing.T) {
+	s := openService(t, &fakeDriver{instances: make(map[string]vm.Instance)})
+	const unavailable = "sandbox state unavailable"
+	for _, c := range []struct {
+		name       string
+		err        error
+		status     int
+		code       string
+		retryAfter string
+		message    string
+		strictText bool
+	}{
+		{"no worker", fmt.Errorf("place: %w", errNoWorker), 503, "worker-unavailable", "", unavailable, true},
+		{"failed start", fmt.Errorf("%w: boot failed", errLaunch), 503, "launch-failed", "", unavailable, true},
+		{"ledger", errors.New("database is locked"), 503, "state-unavailable", "", unavailable, true},
+		{"draining", errDraining, 503, "draining", "30", "draining: sandboxd is restarting; retry later", true},
+		{"memory floor", errMemoryFloor, 503, "memory-floor", "", "worker host memory is below its floor; retry later", false},
+		{"uncoded", &refusal{status: http.StatusConflict, message: "volume is attached to another sandbox"}, 409, "", "", "volume is attached to another sandbox", false},
+	} {
+		for _, profile := range []Profile{ProfileStrict, ProfileE2B} {
+			got := httptest.NewRecorder()
+			s.writeRefusal(got, profile, launchRefusal(c.err))
+			want := fmt.Sprintf("{\"code\":%d,\"message\":%q}\n", c.status, c.message)
+			if profile == ProfileStrict && c.strictText {
+				want = c.message + "\n"
+			}
+			if got.Code != c.status || got.Header().Get("X-Sandboxd-Refusal") != c.code || got.Header().Get("Retry-After") != c.retryAfter || got.Body.String() != want {
+				t.Errorf("%s, %s: %d %v %q, want %d %q %q", c.name, profile, got.Code, got.Header(), got.Body.String(), c.status, c.code, want)
+			}
+		}
+	}
+}
+
+// TestE2BRefusalsNameTheCause: the routes that start an e2b sandbox name
+// the cause of every 503, also when it lies outside the launch itself.
+func TestE2BRefusalsNameTheCause(t *testing.T) {
+	expect := func(what, code string, got *httptest.ResponseRecorder) {
+		t.Helper()
+		if got.Code != http.StatusServiceUnavailable || got.Header().Get("X-Sandboxd-Refusal") != code {
+			t.Errorf("%s: %d %v %s, want 503 %s", what, got.Code, got.Header(), got.Body.String(), code)
+		}
+	}
+	driver := newPausingDriver()
+	s := openAt(t, filepath.Join(t.TempDir(), "ledger.sqlite"), driver, mixedConfig(e2bBase, 2))
+	id := createE2B(t, s, map[string]any{"templateID": "base"}).ID
+	expectStatus(t, s, http.MethodPost, "/sandboxes/"+id+"/pause", nil, http.StatusNoContent)
+	driver.mu.Lock()
+	driver.listError = errors.New("worker offline")
+	driver.mu.Unlock()
+	expect("resume of an unobservable sandbox", "state-unavailable", request(t, s, http.MethodPost, "/sandboxes/"+id+"/resume", nil))
+	expect("connect to an unobservable sandbox", "state-unavailable", request(t, s, http.MethodPost, "/v2/sandboxes/"+id+"/connect", map[string]any{}))
+	driver.mu.Lock()
+	driver.listError = nil
+	driver.mu.Unlock()
+	setClosing := func(closing bool) {
+		s.mu.Lock()
+		s.closing = closing
+		s.mu.Unlock()
+	}
+	setClosing(true)
+	closing := request(t, s, http.MethodPost, "/sandboxes/"+id+"/resume", nil)
+	setClosing(false)
+	expect("resume while closing", "service-closing", closing)
+
+	withVolumes, _, volumes := openVolumes(t, 1)
+	volumes.err = errors.New("disk on fire")
+	expect("create when volumes cannot be read", "state-unavailable", request(t, withVolumes, http.MethodPost, "/v2/sandboxes",
+		json.RawMessage(`{"templateID":"base","volumeMounts":[{"name":"data","path":"/data"}]}`)))
+
+	// envd refuses its /init: the started sandbox is destroyed.
+	guest := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusBadRequest) }))
+	defer guest.Close()
+	broken := &wakeDriver{pausingDriver: newPausingDriver(), guest: guest.Listener.Addr().String()}
+	s = openAt(t, filepath.Join(t.TempDir(), "ledger.sqlite"), broken, mixedConfig(e2bBase, 1))
+	expect("create whose envd fails", "launch-failed", request(t, s, http.MethodPost, "/v2/sandboxes", map[string]any{"templateID": "base"}))
 }
 
 // TestDrainKeepsResumeAnswersForNonPausedSandboxes: draining refuses only the

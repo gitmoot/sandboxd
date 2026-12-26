@@ -185,36 +185,39 @@ type volumeMountRequest struct {
 // slot is reserved. Callers have refused volumeMounts unless volumes are on.
 // A hardened guest's root is read-only, so its mount point must lie below
 // its writable home.
-func (s *Service) volumeMount(ctx context.Context, raw json.RawMessage, hardened bool) (*vm.VolumeMount, int, string) {
+func (s *Service) volumeMount(ctx context.Context, raw json.RawMessage, hardened bool) (*vm.VolumeMount, *refusal) {
 	if absent(raw) {
-		return nil, 0, ""
+		return nil, nil
+	}
+	invalid := func(message string) (*vm.VolumeMount, *refusal) {
+		return nil, &refusal{status: http.StatusBadRequest, message: message}
 	}
 	decoder := json.NewDecoder(bytes.NewReader(raw))
 	decoder.DisallowUnknownFields()
 	var mounts []volumeMountRequest
 	if err := decoder.Decode(&mounts); err != nil {
-		return nil, http.StatusBadRequest, "invalid volumeMounts: a list of {name, path}"
+		return invalid("invalid volumeMounts: a list of {name, path}")
 	}
 	switch {
 	case len(mounts) == 0:
-		return nil, 0, ""
+		return nil, nil
 	case len(mounts) > 1:
-		return nil, http.StatusBadRequest, "at most one volume mount per sandbox"
+		return invalid("at most one volume mount per sandbox")
 	}
 	requested := mounts[0]
 	if !vm.ValidMountPath(requested.Path) {
-		return nil, http.StatusBadRequest, fmt.Sprintf("invalid volume mount path %q: an absolute, clean path other than / of letters, digits and ._/-", requested.Path)
+		return invalid(fmt.Sprintf("invalid volume mount path %q: an absolute, clean path other than / of letters, digits and ._/-", requested.Path))
 	}
 	if hardened && !vm.ValidHardenedMountPath(requested.Path) {
-		return nil, http.StatusBadRequest, fmt.Sprintf("invalid volume mount path %q: a hardened template's system disk is read-only, so volumes mount only below %s", requested.Path, guestagent.HardenedHome)
+		return invalid(fmt.Sprintf("invalid volume mount path %q: a hardened template's system disk is read-only, so volumes mount only below %s", requested.Path, guestagent.HardenedHome))
 	}
 	if !vm.ValidVolumeName(requested.Name) {
-		return nil, http.StatusBadRequest, fmt.Sprintf("invalid volume name %q", requested.Name)
+		return invalid(fmt.Sprintf("invalid volume name %q", requested.Name))
 	}
 	volumes, err := s.volumes.Volumes(ctx)
 	if err != nil {
 		log.Printf("volume mount: %v", err)
-		return nil, http.StatusServiceUnavailable, "volume state unavailable"
+		return nil, &refusal{status: http.StatusServiceUnavailable, message: "volume state unavailable", code: refusalStateUnavailable}
 	}
 	for _, volume := range volumes {
 		if volume.Name != requested.Name {
@@ -223,11 +226,11 @@ func (s *Service) volumeMount(ctx context.Context, raw json.RawMessage, hardened
 		// A courtesy check: the driver refuses an attached volume
 		// authoritatively at Create, after a slot is reserved.
 		if volume.AttachedTo != "" {
-			return nil, http.StatusConflict, fmt.Sprintf("volume %q is attached to sandbox %s", volume.Name, volume.AttachedTo)
+			return nil, &refusal{status: http.StatusConflict, message: fmt.Sprintf("volume %q is attached to sandbox %s", volume.Name, volume.AttachedTo)}
 		}
-		return &vm.VolumeMount{ID: volume.ID, Path: requested.Path}, 0, ""
+		return &vm.VolumeMount{ID: volume.ID, Path: requested.Path}, nil
 	}
-	return nil, http.StatusNotFound, fmt.Sprintf("volume %q not found", requested.Name)
+	return nil, &refusal{status: http.StatusNotFound, message: fmt.Sprintf("volume %q not found", requested.Name)}
 }
 
 // serveVolumeResize answers POST /volumes/{id}/resize, an operator route

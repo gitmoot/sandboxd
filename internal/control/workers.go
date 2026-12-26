@@ -97,17 +97,27 @@ type member struct {
 	err        string
 }
 
-// refusal is a create that provably allocated nothing, or one whose volume
-// the driver found in use (its row is then held like any failed start).
-// code, when set, goes out as the X-Sandboxd-Refusal header so a client
-// tells retryable 503s apart without parsing text.
+// refusal is the HTTP answer for a refused or failed create, pause or
+// resume. Refusals with a fixed answer are the package values below.
 type refusal struct {
 	status  int
 	message string
-	code    string
+	// code, when set, goes out as the X-Sandboxd-Refusal header so a client
+	// tells retryable 503s apart without parsing text.
+	code string
+	// retryAfter, when set, goes out as Retry-After (seconds).
+	retryAfter string
+	// strictText keeps the strict create's historical plain-text body; its
+	// other refusals are JSON.
+	strictText bool
 }
 
 func (r *refusal) Error() string { return r.message }
+
+// envd is r as the e2b proxy's answer.
+func (r *refusal) envd() *envd.Refusal {
+	return &envd.Refusal{Status: r.status, Code: r.code, Message: r.message, RetryAfter: r.retryAfter}
+}
 
 // X-Sandboxd-Refusal values (docs/compatibility.md, "Draining before a
 // restart").
@@ -126,50 +136,62 @@ const (
 	refusalPausedCapacity = "paused-capacity"
 )
 
-// drainRetryAfter is the Retry-After, in seconds, of a create refused while
-// draining.
-const drainRetryAfter = "30"
+var (
+	// errDraining refuses a create or resume while the service drains.
+	errDraining = &refusal{status: http.StatusServiceUnavailable, message: "draining: sandboxd is restarting; retry later", code: refusalDraining, retryAfter: "30", strictText: true}
+	// errServiceClosing refuses a pause or resume once Close started.
+	errServiceClosing = &refusal{status: http.StatusServiceUnavailable, message: "service closing", code: refusalServiceClosing}
+	// errMemoryFloor refuses a create or resume below the local worker's
+	// memory floor.
+	errMemoryFloor  = &refusal{status: http.StatusServiceUnavailable, message: "worker host memory is below its floor; retry later", code: refusalMemoryFloor}
+	errResumeFailed = &refusal{status: http.StatusServiceUnavailable, message: "sandbox resume failed", code: refusalLaunchFailed}
 
-// errDraining refuses a create or resume while the service drains.
-var errDraining = &refusal{status: http.StatusServiceUnavailable, message: "draining: sandboxd is restarting; retry later", code: refusalDraining}
+	// The 503s below share the historical "sandbox state unavailable" text;
+	// only the code names the cause. stateUnavailable: state could not be
+	// read or written.
+	stateUnavailable     = &refusal{status: http.StatusServiceUnavailable, message: "sandbox state unavailable", code: refusalStateUnavailable, strictText: true}
+	errWorkerUnavailable = &refusal{status: http.StatusServiceUnavailable, message: "sandbox state unavailable", code: refusalWorkerUnavailable, strictText: true}
+	errLaunchFailed      = &refusal{status: http.StatusServiceUnavailable, message: "sandbox state unavailable", code: refusalLaunchFailed, strictText: true}
+)
 
-// writeRefusal answers a refused create or resume: the X-Sandboxd-Refusal
-// header when the refusal has a code (with Retry-After while draining), then
-// the body in profile's format. The strict create keeps its historical
-// bodies: plain text for draining and the "sandbox state unavailable" 503s,
-// JSON for the driver's and scheduler's refusals.
+// presentRefusal is how an e2b route answers present's error for sandbox id.
+func presentRefusal(err error, id string) *refusal {
+	ref := &refusal{status: statusFor(err), message: fmt.Sprintf("sandbox %q unavailable", id)}
+	if ref.status == http.StatusServiceUnavailable {
+		ref.code = refusalStateUnavailable
+	}
+	return ref
+}
+
+// writeRefusal answers with ref: its headers, then the body in profile's
+// format.
 func (s *Service) writeRefusal(w http.ResponseWriter, profile Profile, ref *refusal) {
 	if ref.code != "" {
 		w.Header().Set("X-Sandboxd-Refusal", ref.code)
 	}
-	if ref.code == refusalDraining {
-		w.Header().Set("Retry-After", drainRetryAfter)
+	if ref.retryAfter != "" {
+		w.Header().Set("Retry-After", ref.retryAfter)
 	}
-	if profile != ProfileE2B && ref.code != refusalDraining && ref.message != stateUnavailable.message {
+	if profile != ProfileE2B && !ref.strictText {
 		apiError(w, ref.status, ref.message)
 		return
 	}
 	s.fail(w, profile, ref.status, ref.message)
 }
 
-// stateUnavailable is the 503 of a create or resume whose state could not
-// be read or written.
-var stateUnavailable = &refusal{status: http.StatusServiceUnavailable, message: "sandbox state unavailable", code: refusalStateUnavailable}
-
 // launchRefusal is how a create answers launch's error: its own refusal, or
-// a 503 with the historical "sandbox state unavailable" text whose code
-// names the cause: no compatible worker online, a VM start that failed or
-// is unproven (its reservation stays held until reconciliation), or the
-// ledger.
+// a 503 whose code names the cause: no compatible worker online, a VM start
+// that failed or is unproven (its reservation stays held until
+// reconciliation), or the ledger.
 func launchRefusal(err error) *refusal {
 	var refused *refusal
 	switch {
 	case errors.As(err, &refused):
 		return refused
 	case errors.Is(err, errNoWorker):
-		return &refusal{status: http.StatusServiceUnavailable, message: stateUnavailable.message, code: refusalWorkerUnavailable}
+		return errWorkerUnavailable
 	case errors.Is(err, errLaunch):
-		return &refusal{status: http.StatusServiceUnavailable, message: stateUnavailable.message, code: refusalLaunchFailed}
+		return errLaunchFailed
 	}
 	return stateUnavailable
 }
@@ -643,7 +665,7 @@ func (s *Service) admit(ctx context.Context, row *store.Row, place placement) (*
 func (s *Service) places(rows []store.Row, sharing []string) (used, paused map[string]int) {
 	used, paused = make(map[string]int), make(map[string]int)
 	for _, row := range rows {
-		if s.cfg.MaxPaused == 0 || row.State != "paused" {
+		if store.HoldsRunningPlace(row.State, s.cfg.MaxPaused > 0) {
 			used[row.WorkerID]++
 		}
 		if pausedState(row.State) {

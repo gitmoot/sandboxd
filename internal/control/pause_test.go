@@ -286,13 +286,11 @@ func TestAutoPauseAtEndTimeAndRetention(t *testing.T) {
 	cfg.PauseRetention = 2 * time.Second
 	s := openAt(t, filepath.Join(t.TempDir(), "ledger.sqlite"), driver, cfg)
 	id := createE2B(t, s, map[string]any{"templateID": "base", "autoPause": true, "timeout": 1}).ID
+	// The row settles after the driver's pause.
 	waitFor(t, s, "the auto-pause", func() bool {
 		instance, _ := driver.instance(id)
-		return instance.Paused
+		return instance.Paused && describedSandbox(t, s, id).State == "paused"
 	})
-	if described := describedSandbox(t, s, id); described.State != "paused" {
-		t.Fatalf("auto-paused sandbox: %+v", described)
-	}
 	waitFor(t, s, "the retention to lapse", func() bool {
 		_, ok := driver.instance(id)
 		return !ok
