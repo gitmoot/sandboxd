@@ -169,6 +169,20 @@ func TestFirecrackerStrictWithoutInternet(t *testing.T) {
 	if got, err := d.Egress(ctx, fcTestID); err != nil || !got.Equal(EgressPolicy{}) {
 		t.Fatalf("recorded policy %+v, %v", got, err)
 	}
+	// Whatever the namespace holds when the next daemon starts, it ends
+	// with the closed table.
+	netns := fcNetnsPrefix + fcTestID
+	host.tables[netns] = fcNetnsRuleset(d.deny4, 8443)
+	restarted, err := newFirecrackerDriver(cfg, host)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := restarted.ReapplyEgress(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got := host.tables[netns]; got != fcNetnsPolicyRuleset(d.deny4, 8443, EgressPolicy{}) {
+		t.Fatalf("table after a restart:\n%s", got)
+	}
 }
 
 func TestFirecrackerCreateRefusesEgress(t *testing.T) {

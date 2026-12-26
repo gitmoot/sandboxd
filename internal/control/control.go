@@ -67,8 +67,10 @@ type Config struct {
 	Volumes vm.Volumes
 	// Egress, when set, accepts E2B's allow_internet_access and network
 	// allowOut/denyOut at create and serves PUT /sandboxes/{id}/network from
-	// the local driver's per-sandbox egress policies; nil refuses both (501)
-	// as unsupported. A sandbox with a policy runs only on the local worker.
+	// the local driver's per-sandbox egress policies, and
+	// allow_internet_access false on a gitmoot-strict create; nil refuses all
+	// of them (501, the strict create 400). A sandbox with a policy runs only
+	// on the local worker.
 	Egress vm.EgressPolicies
 	// PauseRetention is how long a paused sandbox is kept before it is
 	// destroyed; 0 means DefaultPauseRetention. Pause and resume are served
