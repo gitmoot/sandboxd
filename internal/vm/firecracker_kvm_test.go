@@ -282,6 +282,55 @@ func TestFirecrackerKVMHostPort(t *testing.T) {
 	}
 }
 
+// TestFirecrackerKVMStrictWithoutInternet boots two gitmoot-strict guests:
+// one without internet, which reaches only 10.0.2.2:<host port>, and a plain
+// one, which keeps its internet and DNS.
+func TestFirecrackerKVMStrictWithoutInternet(t *testing.T) {
+	if os.Getenv("SANDBOXD_FC_KVM") != "1" {
+		t.Skip("set SANDBOXD_FC_KVM=1 to boot real Firecracker VMs")
+	}
+	allowed := kvmListen(t, ":0")
+	other := strconv.Itoa(kvmListen(t, ":0"))
+	d, image, ctx := newKVMFirecracker(t, "SANDBOXD_FC_IMAGE", "review-amd64-*.ext4", allowed)
+	const closed, plain = "sandboxd-0000000000000000000000000000kvm5", "sandboxd-0000000000000000000000000000kvm6"
+	for i, spec := range []Spec{{ID: closed, Egress: &EgressPolicy{}}, {ID: plain}} {
+		spec.Image, spec.Network, spec.CPUs, spec.MemoryMiB = image, FirecrackerSlotNames(2)[i], 1, 512
+		if _, err := d.Create(ctx, spec); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// udpDNS asks server for example.com and reports whether an answer came.
+	udpDNS := func(id, server string) string {
+		_, out, _ := kvmRun(ctx, t, d, id, "/bin/bash", "-c", `timeout 4 bash -c 'exec 3<>"/dev/udp/$1/53"; printf "\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x07example\x03com\x00\x00\x01\x00\x01" >&3; read -r -t 3 -N 1 <&3' dns "$0" 2>/dev/null && echo open || echo closed`, server)
+		return strings.TrimSpace(out)
+	}
+	port := strconv.Itoa(allowed)
+	for _, c := range []struct{ target, closed, plain string }{
+		{"10.0.2.2:" + port, "open", "open"},
+		{"1.1.1.1:443", "closed", "open"},
+		{"1.1.1.1:53", "closed", "open"},
+		{"8.8.8.8:53", "closed", "open"},
+		{"10.0.2.2:" + other, "closed", "closed"},
+		{"10.0.2.2:22", "closed", "closed"},
+		{"10.0.2.3:53", "closed", "closed"},
+	} {
+		if got := kvmProbe(ctx, t, d, closed, c.target); got != c.closed {
+			t.Errorf("guest without internet, tcp %s: %q, want %q", c.target, got, c.closed)
+		}
+		if got := kvmProbe(ctx, t, d, plain, c.target); got != c.plain {
+			t.Errorf("plain guest, tcp %s: %q, want %q", c.target, got, c.plain)
+		}
+	}
+	for _, server := range []string{"1.1.1.1", "8.8.8.8"} {
+		if got := udpDNS(closed, server); got != "closed" {
+			t.Errorf("guest without internet, udp dns %s: %q", server, got)
+		}
+		if got := udpDNS(plain, server); got != "open" {
+			t.Errorf("plain guest, udp dns %s: %q", server, got)
+		}
+	}
+}
+
 // TestFirecrackerKVMGoImage boots the review-go126 image and builds a tiny
 // module offline. SANDBOXD_FC_GO_IMAGE overrides the one
 // <root>/images/review-go126-amd64-*.ext4.

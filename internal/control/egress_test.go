@@ -170,6 +170,65 @@ func TestCreateEgressPolicy(t *testing.T) {
 	}
 }
 
+// A gitmoot-strict create takes allow_internet_access false and nothing
+// else, and only a sandbox created so shows the field in its detail.
+func TestStrictCreateWithoutInternet(t *testing.T) {
+	s, driver, egress := openEgress(t, 2)
+	body := func(job string, value any) map[string]any {
+		b := createBody(job, 1)
+		b["allow_internet_access"] = value
+		return b
+	}
+	for _, value := range []any{true, nil, "false", 0, map[string]any{}} {
+		if got := request(t, s, http.MethodPost, "/sandboxes", body("job-bad", value)); got.Code != http.StatusBadRequest {
+			t.Errorf("allow_internet_access %v: %d %s", value, got.Code, got.Body.String())
+		}
+	}
+	if n := len(driver.recorded()); n != 0 {
+		t.Fatalf("refused creates started %d VMs", n)
+	}
+	detail := func(create map[string]any) map[string]any {
+		t.Helper()
+		created := request(t, s, http.MethodPost, "/sandboxes", create)
+		if created.Code != http.StatusCreated {
+			t.Fatalf("create: %d %s", created.Code, created.Body.String())
+		}
+		id := decodeBody[sandbox](t, created.Body).ID
+		specs := driver.recorded()
+		if policy := specs[len(specs)-1].Egress; policy != nil {
+			egress.mu.Lock()
+			egress.policies[id] = *policy
+			egress.mu.Unlock()
+		}
+		got := request(t, s, http.MethodGet, "/sandboxes/"+id, nil)
+		if got.Code != http.StatusOK {
+			t.Fatalf("detail: %d %s", got.Code, got.Body.String())
+		}
+		return decodeBody[map[string]any](t, got.Body)
+	}
+	if got := detail(body("job-1", false)); got["allowInternetAccess"] != false {
+		t.Errorf("detail without internet: %v", got)
+	}
+	if got, shown := detail(createBody("job-2", 1))["allowInternetAccess"]; shown {
+		t.Errorf("a plain strict sandbox shows allowInternetAccess %v", got)
+	}
+	specs := driver.recorded()
+	if len(specs) != 2 || specs[0].Egress == nil || !samePolicy(*specs[0].Egress, vm.EgressPolicy{}) || specs[1].Egress != nil {
+		t.Fatalf("specs: %+v", specs)
+	}
+}
+
+// Without egress policies the field is refused, never ignored.
+func TestStrictCreateWithoutInternetNeedsEnforcement(t *testing.T) {
+	driver := &specDriver{fakeDriver: &fakeDriver{instances: map[string]vm.Instance{}}}
+	s := openAt(t, filepath.Join(t.TempDir(), "ledger.sqlite"), driver, mixedConfig(nil, 1))
+	body := createBody("job-1", 1)
+	body["allow_internet_access"] = false
+	if got := request(t, s, http.MethodPost, "/sandboxes", body); got.Code != http.StatusBadRequest || len(driver.recorded()) != 0 {
+		t.Fatalf("create: %d %s, %d VMs", got.Code, got.Body.String(), len(driver.recorded()))
+	}
+}
+
 // A refused egress option reserves no slot and never reaches the driver.
 func TestCreateEgressRefusals(t *testing.T) {
 	s, driver, _ := openEgress(t, 2)

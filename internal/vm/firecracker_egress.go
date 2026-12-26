@@ -110,8 +110,8 @@ func (d *FirecrackerDriver) checkEgressSpec(spec Spec) (*EgressPolicy, error) {
 	if spec.Egress == nil {
 		return nil, nil
 	}
-	if !spec.Envd {
-		return nil, errors.New("only e2b guests take an egress policy")
+	if !spec.Envd && !spec.Egress.Equal(EgressPolicy{}) {
+		return nil, errors.New("a gitmoot-strict guest takes no egress policy other than no internet")
 	}
 	policy := EgressPolicy{AllowInternet: spec.Egress.AllowInternet}.Apply(EgressUpdate{Allow: &spec.Egress.Allow, Deny: &spec.Egress.Deny})
 	if err := validEgress(policy); err != nil {
@@ -168,7 +168,7 @@ func (d *FirecrackerDriver) UpdateEgress(ctx context.Context, id string, u Egres
 		return EgressPolicy{}, fmt.Errorf("Firecracker VM %q is not running", id)
 	}
 	if !vm.meta.Envd {
-		return EgressPolicy{}, errors.New("only e2b guests take an egress policy")
+		return EgressPolicy{}, errors.New("only an e2b guest's egress policy can be updated")
 	}
 	current := DefaultEgress()
 	if vm.meta.Egress != nil {
@@ -198,7 +198,7 @@ func (d *FirecrackerDriver) UpdateEgress(ctx context.Context, id string, u Egres
 	return merged, nil
 }
 
-// ReapplyEgress installs every running e2b VM's recorded policy again. Run it
+// ReapplyEgress installs every running VM's recorded policy again. Run it
 // once at start, after Arm and before serving: it snapshots the inventory
 // first, so run while UpdateEgress can be live it could install an older
 // policy over a newer one. A daemon killed during UpdateEgress can leave the

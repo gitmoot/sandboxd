@@ -121,6 +121,22 @@ func createEgress(allowInternet, network json.RawMessage) (*vm.EgressPolicy, err
 	return &policy, nil
 }
 
+// strictEgress returns the egress policy a gitmoot-strict create asks for:
+// nil when allow_internet_access is absent, no public egress when it is
+// false. Nothing else is accepted, and false is refused where no local
+// driver would enforce it.
+func (s *Service) strictEgress(allowInternet json.RawMessage) (*vm.EgressPolicy, error) {
+	switch {
+	case len(allowInternet) == 0:
+		return nil, nil
+	case string(allowInternet) != "false":
+		return nil, errors.New("allow_internet_access must be false or absent")
+	case s.egress == nil:
+		return nil, errors.New("allow_internet_access is not supported: this gateway enforces no egress policies")
+	}
+	return &vm.EgressPolicy{}, nil
+}
+
 // networkUpdate parses E2B's SandboxNetworkUpdateConfig. Only present fields
 // change: sandboxd deliberately differs from E2B, whose update clears omitted
 // ones, so an update can never silently reopen the internet. An explicit
@@ -233,13 +249,14 @@ type egressNetworkInfo struct {
 }
 
 // describeEgress adds an e2b sandbox's egress policy to its detail when the
-// local driver enforces it; other sandboxes keep their detail unchanged. The
+// local driver enforces it. A gitmoot-strict sandbox only ever shows
+// allowInternetAccess false; with internet its detail is unchanged. The
 // detail is the SDKs' get_info, so an unreadable policy never fails it: the
 // fields stay unset (unknown), never the default. live already proved the
 // sandbox running, so a driver's ErrNoVM here is a race that the next
 // request's reconciliation judges, not a not-found.
 func (s *Service) describeEgress(ctx context.Context, row store.Row, m *member, described *sandbox) {
-	if s.egress == nil || m != s.localMember || rowProfile(row.Profile) != ProfileE2B {
+	if s.egress == nil || m != s.localMember {
 		return
 	}
 	callCtx, cancel := context.WithTimeout(ctx, workerTimeout)
@@ -247,6 +264,9 @@ func (s *Service) describeEgress(ctx context.Context, row store.Row, m *member, 
 	cancel()
 	if err != nil {
 		log.Printf("sandbox %s: egress policy unreadable, omitted from detail: %v", row.ID, err)
+		return
+	}
+	if rowProfile(row.Profile) == ProfileStrict && policy.AllowInternet {
 		return
 	}
 	described.AllowInternetAccess = &policy.AllowInternet
