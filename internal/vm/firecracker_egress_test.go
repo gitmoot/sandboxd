@@ -149,6 +149,28 @@ func TestFirecrackerCreateWithEgress(t *testing.T) {
 	}
 }
 
+// A gitmoot-strict guest without internet gets the policy table, host port
+// included, keeps it over a daemon restart, and cannot be opened later.
+func TestFirecrackerStrictWithoutInternet(t *testing.T) {
+	ctx := context.Background()
+	d, host, cfg := newTestFirecracker(t, func(c *FirecrackerConfig) { c.HostPort = 8443 })
+	spec := fcEnvdSpec(fcTestID, "sbx0", &EgressPolicy{})
+	spec.Image, spec.Envd = cfg.Images[0], false
+	if _, err := d.Create(ctx, spec); err != nil {
+		t.Fatal(err)
+	}
+	if network := lastNetwork(t, host); network.Ruleset != fcNetnsPolicyRuleset(d.deny4, 8443, EgressPolicy{}) || network.Marker != fcEgressMarker(EgressPolicy{}) {
+		t.Fatalf("strict guest without internet got another table:\n%s", network.Ruleset)
+	}
+	open := true
+	if _, err := d.UpdateEgress(ctx, fcTestID, EgressUpdate{AllowInternet: &open}); err == nil {
+		t.Fatal("a strict guest was opened to the internet")
+	}
+	if got, err := d.Egress(ctx, fcTestID); err != nil || !got.Equal(EgressPolicy{}) {
+		t.Fatalf("recorded policy %+v, %v", got, err)
+	}
+}
+
 func TestFirecrackerCreateRefusesEgress(t *testing.T) {
 	ctx := context.Background()
 	d, host, cfg := newTestFirecracker(t)
@@ -162,10 +184,16 @@ func TestFirecrackerCreateRefusesEgress(t *testing.T) {
 			t.Errorf("%s policy accepted", name)
 		}
 	}
-	strict := fcEnvdSpec(fcTestID, "sbx0", &EgressPolicy{})
-	strict.Image, strict.Envd = cfg.Images[0], false
-	if _, err := d.Create(ctx, strict); err == nil {
-		t.Error("a gitmoot-strict guest took an egress policy")
+	for name, policy := range map[string]EgressPolicy{
+		"internet":  DefaultEgress(),
+		"allow out": {Allow: prefixes(t, "1.1.1.1/32")},
+		"deny out":  {Deny: prefixes(t, "1.1.1.1/32")},
+	} {
+		strict := fcEnvdSpec(fcTestID, "sbx0", &policy)
+		strict.Image, strict.Envd = cfg.Images[0], false
+		if _, err := d.Create(ctx, strict); err == nil {
+			t.Errorf("a gitmoot-strict guest took the %s policy", name)
+		}
 	}
 	if len(host.networks) != 0 {
 		t.Fatal("a refused create built a network")

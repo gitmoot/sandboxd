@@ -636,6 +636,8 @@ type createRequest struct {
 	Secure     bool              `json:"secure"`
 	Metadata   map[string]string `json:"metadata"`
 	EnvVars    map[string]string `json:"envVars"`
+	// AllowInternetAccess is absent or false; see strictEgress.
+	AllowInternetAccess json.RawMessage `json:"allow_internet_access"`
 }
 
 type timeoutRequest struct {
@@ -681,7 +683,8 @@ type sandbox struct {
 	Metadata    map[string]string `json:"metadata"`
 	Domain      string            `json:"domain"`
 	// Set only by GET /sandboxes/{id} for an e2b sandbox whose driver
-	// enforces egress policies (egress.go); never listed.
+	// enforces egress policies, and for a gitmoot-strict one created
+	// without internet (egress.go); never listed.
 	AllowInternetAccess *bool              `json:"allowInternetAccess,omitempty"`
 	Network             *egressNetworkInfo `json:"network,omitempty"`
 }
@@ -753,6 +756,11 @@ func (s *Service) create(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "unsupported sandbox request", http.StatusBadRequest)
 		return
 	}
+	egress, err := s.strictEgress(request.AllowInternetAccess)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
 	ttl, ok := s.ttl(request.Timeout)
 	if !ok {
 		http.Error(w, "invalid sandbox timeout", http.StatusBadRequest)
@@ -783,7 +791,7 @@ func (s *Service) create(w http.ResponseWriter, r *http.Request) {
 	row := store.Row{ID: "sandboxd-" + idBytes, TokenHash: hash[:], Metadata: string(metadata), JobID: owner.job,
 		TemplateID: template.ID, Profile: string(ProfileStrict), Attempt: owner.attempt, Generation: owner.generation,
 		Fence: request.Metadata["daemon_fencing_token"], Started: started, Ends: started.Add(ttl)}
-	if err := s.launch(r.Context(), &row, placement{}); err != nil {
+	if err := s.launch(r.Context(), &row, placement{egress: egress}); err != nil {
 		s.writeRefusal(w, ProfileStrict, launchRefusal(err))
 		return
 	}

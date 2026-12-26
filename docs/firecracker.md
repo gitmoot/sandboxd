@@ -132,7 +132,8 @@ sandboxes, at create and through `PUT /sandboxes/{id}/network` (API
 semantics: [compatibility](compatibility.md#egress-policies)). There is
 nothing to configure: the per-sandbox request is the opt-in. A sandbox
 created without one keeps the namespace table above, byte for byte;
-`gitmoot-strict` sandboxes never get a policy. Enrolled workers, the Mac
+a `gitmoot-strict` sandbox takes only `allow_internet_access: false`, at
+create, and it cannot be changed later. Enrolled workers, the Mac
 driver and `sandboxd-dev` enforce none, so the gateway refuses such requests
 (or places the sandbox on its local worker only) instead of ignoring them.
 
@@ -1013,6 +1014,8 @@ that. Upgrade every instance on a host to a binary with claims.
   exit codes, CopyIn, cross-guest isolation, host and private probes against
   a host listener on every interface, internet access and cleanup;
   `TestFirecrackerKVMHostPort` the `-fc-host-port` exception;
+  `TestFirecrackerKVMStrictWithoutInternet` a `gitmoot-strict` guest that
+  reaches only that port, beside one with internet;
   `TestFirecrackerKVMGoImage` the Go review image;
   `TestFirecrackerKVMSnapshot` two clones restored from one template
   snapshot (different `/dev/urandom` output, the host's clock, internet
