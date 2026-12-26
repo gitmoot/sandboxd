@@ -134,6 +134,8 @@ const (
 	refusalPaused = "paused"
 	// refusalPausedCapacity refuses a pause beyond the gateway's -max-paused.
 	refusalPausedCapacity = "paused-capacity"
+	// refusalPauseFailed is a pause the driver could not carry out.
+	refusalPauseFailed = "pause-failed"
 )
 
 var (
@@ -146,6 +148,7 @@ var (
 	errMemoryFloor  = &refusal{status: http.StatusServiceUnavailable, message: "worker host memory is below its floor; retry later", code: refusalMemoryFloor}
 	errResumeFailed = &refusal{status: http.StatusServiceUnavailable, message: "sandbox resume failed", code: refusalLaunchFailed}
 
+	errPauseFailed = &refusal{status: http.StatusServiceUnavailable, message: "sandbox pause failed", code: refusalPauseFailed}
 	// The 503s below share the historical "sandbox state unavailable" text;
 	// only the code names the cause. stateUnavailable: state could not be
 	// read or written.

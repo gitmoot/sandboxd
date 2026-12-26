@@ -1479,7 +1479,7 @@ func (d *FirecrackerDriver) streamAgent(ctx context.Context, id string, stream f
 	unwatch()
 	select {
 	case gateErr := <-failed:
-		return 0, fmt.Errorf("%w: %w", ErrFirewallLost, gateErr)
+		return 0, fmt.Errorf("%w: %w", ErrIsolationLost, gateErr)
 	default:
 	}
 	if guestagent.TaggedRefusal(err) {

@@ -148,7 +148,7 @@ func TestGuestConnectReplacedWithClientGoneKeepsSandbox(t *testing.T) {
 type blockedGuest struct {
 	guestFixture
 	attached chan chan struct{} // per Attach, once started: close it to write
-	lost     bool               // Attach then ends with ErrFirewallLost instead
+	lost     bool               // Attach then ends with ErrIsolationLost instead
 }
 
 func (g *blockedGuest) Attachable(context.Context, string) error { return nil }
@@ -159,7 +159,7 @@ func (g *blockedGuest) Attach(_ context.Context, _ string, attachment vm.Attachm
 	g.attached <- write
 	<-write
 	if g.lost {
-		return 0, vm.ErrFirewallLost
+		return 0, vm.ErrIsolationLost
 	}
 	_, err := stdout.Write([]byte("0123456789"))
 	return 0, err
@@ -406,6 +406,39 @@ func TestDetachEndsStreamAndKeepsSandbox(t *testing.T) {
 	h.ServeHTTP(w, processRequest(context.Background(), "Start", `{"process":{"cmd":"/bin/sleep"}}`))
 	if events, end := streamEvents(t, w.Body.Bytes()); len(events) != 0 || !bytes.Contains(end, []byte(`"unavailable"`)) {
 		t.Fatalf("after detach: events=%v end=%s", events, end)
+	}
+}
+
+// lostGuest loses its VM's isolation while Detach ends its stream.
+type lostGuest struct {
+	guestFixture
+	started chan struct{}
+}
+
+func (g *lostGuest) Run(ctx context.Context, _ string, command vm.Command, _, _ io.Writer) (int, error) {
+	command.OnStart(123)
+	close(g.started)
+	<-ctx.Done()
+	return 0, vm.ErrIsolationLost
+}
+
+// A VM lost during the shutdown's detach is gone: the sandbox is aborted
+// and the client is not told that it was kept.
+func TestDetachOfALostGuestAborts(t *testing.T) {
+	guest := &lostGuest{started: make(chan struct{})}
+	auth := abortRecorder{calls: make(chan string, 1)}
+	h := &Handler{Driver: guest, Authorizer: auth, GatewayHost: "mac.private.test"}
+	w := httptest.NewRecorder()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		h.ServeHTTP(w, processRequest(context.Background(), "Start", `{"process":{"cmd":"/bin/sleep"}}`))
+	}()
+	<-guest.started
+	h.Detach(context.Background())
+	<-done
+	if _, end := streamEvents(t, w.Body.Bytes()); len(auth.calls) != 1 || bytes.Contains(end, []byte("kept")) {
+		t.Fatalf("%d aborts, end=%s", len(auth.calls), end)
 	}
 }
 

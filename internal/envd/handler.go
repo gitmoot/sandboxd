@@ -77,10 +77,11 @@ type Handler struct {
 
 	// holders is, by tagged command, the stream that attached to it last,
 	// until that stream ends. The order is that in which the guest's start
-	// frames are handled here, not the guest's own: an old stream that
+	// frames are handled here, not the guest's own. So an old stream that
 	// fails before its successor's start is handled still destroys the
-	// sandbox, and of two attaches at the same moment the wrong one may
-	// count as the last, whose failure then keeps the sandbox until its end
+	// sandbox. Of two attaches at the same moment the older may count as the
+	// last: if its write fails, it destroys the sandbox; if it ends as
+	// replaced, a later failure of the newer keeps the sandbox until its end
 	// time.
 	holdersMu sync.Mutex
 	holders   map[taggedCommand]*eventWriter
@@ -521,7 +522,8 @@ func (h *Handler) stream(r *http.Request, id, token string, stream *eventWriter,
 		}
 	}
 	code, err := run(ctx, &outputWriter{stream: stream, kind: "stdout"}, &outputWriter{stream: stream, kind: "stderr"}, onStart)
-	if replaced := started && tag != "" && !h.letGo(command, stream); replaced && err != nil && !errors.Is(err, vm.ErrFirewallLost) {
+	lost := errors.Is(err, vm.ErrIsolationLost)
+	if replaced := started && tag != "" && !h.letGo(command, stream); replaced && err != nil && !lost {
 		// Unless the VM is lost, the process and the sandbox belong to the
 		// newer stream, however this one failed. A stream blocked on a
 		// client that is gone fails to write and never reads the guest's
@@ -539,7 +541,7 @@ func (h *Handler) stream(r *http.Request, id, token string, stream *eventWriter,
 	stream.outputMu.Lock()
 	outputErr := stream.outputErr
 	stream.outputMu.Unlock()
-	if err != nil && outputErr == nil {
+	if err != nil && outputErr == nil && !lost {
 		if r.Context().Err() == nil && errors.Is(context.Cause(ctx), guestagent.ErrDetached) {
 			message := "sandboxd is shutting down; sandbox kept"
 			if tag != "" {
@@ -548,10 +550,10 @@ func (h *Handler) stream(r *http.Request, id, token string, stream *eventWriter,
 			_ = stream.errorFrame("unavailable", message)
 			return
 		}
-	}
-	if err != nil && outputErr == nil && retryable(r, err) {
-		_ = stream.errorFrame("unavailable", "guest temporarily unreachable; sandbox kept")
-		return
+		if retryable(r, err) {
+			_ = stream.errorFrame("unavailable", "guest temporarily unreachable; sandbox kept")
+			return
+		}
 	}
 	if err != nil || outputErr != nil || !started {
 		cleanup, cancel := context.WithTimeout(context.Background(), 30*time.Second)

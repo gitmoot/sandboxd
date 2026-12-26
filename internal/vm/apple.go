@@ -720,7 +720,7 @@ func (d *AppleDriver) Run(ctx context.Context, id string, command Command, stdou
 	case gateErr := <-failed:
 		cleanupCtx, stop := context.WithTimeout(context.Background(), 30*time.Second)
 		defer stop()
-		return 0, errors.Join(fmt.Errorf("%w: %w", ErrFirewallLost, gateErr), d.Destroy(cleanupCtx, id))
+		return 0, errors.Join(fmt.Errorf("%w: %w", ErrIsolationLost, gateErr), d.Destroy(cleanupCtx, id))
 	default:
 	}
 	if err == nil {

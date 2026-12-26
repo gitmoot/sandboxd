@@ -145,6 +145,9 @@ func TestE2BRefusalsNameTheCause(t *testing.T) {
 	driver := newPausingDriver()
 	s := openAt(t, filepath.Join(t.TempDir(), "ledger.sqlite"), driver, mixedConfig(e2bBase, 2))
 	id := createE2B(t, s, map[string]any{"templateID": "base"}).ID
+	driver.pauseError = errors.New("snapshot failed")
+	expect("failed pause", "pause-failed", request(t, s, http.MethodPost, "/sandboxes/"+id+"/pause", nil))
+	driver.pauseError = nil
 	expectStatus(t, s, http.MethodPost, "/sandboxes/"+id+"/pause", nil, http.StatusNoContent)
 	driver.mu.Lock()
 	driver.listError = errors.New("worker offline")

@@ -1285,7 +1285,7 @@ func TestFirecrackerFirewallLossWinsOverReplaced(t *testing.T) {
 		}
 		return 0, guestagent.ErrReplaced
 	})
-	if !errors.Is(err, ErrFirewallLost) {
+	if !errors.Is(err, ErrIsolationLost) {
 		t.Fatalf("err = %v", err)
 	}
 }

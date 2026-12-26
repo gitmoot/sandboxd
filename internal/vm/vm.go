@@ -194,9 +194,9 @@ type Attacher interface {
 // commands.
 var ErrAttachUnsupported = errors.New("re-attachable (tagged) commands are not supported by this guest; rebuild its image with this sandboxd version")
 
-// ErrFirewallLost ends a command stream whose VM was destroyed because the
+// ErrIsolationLost ends a command stream whose VM was destroyed because the
 // host firewall no longer isolated it.
-var ErrFirewallLost = errors.New("firewall lost during guest execution")
+var ErrIsolationLost = errors.New("firewall lost during guest execution")
 
 // Driver provides one VM per job attempt. List must return a complete inventory
 // or an error; callers must not infer absence from an incomplete observation.
