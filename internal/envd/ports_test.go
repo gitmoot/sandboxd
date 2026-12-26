@@ -180,6 +180,50 @@ func TestRefusedFullDuplexRequestKeepsConnection(t *testing.T) {
 	}
 }
 
+// A refused request whose unread body makes net/http drop the connection
+// says so in its answer; a pooling client would otherwise send its next
+// request into the closing connection (#120). A small body keeps it.
+func TestRefusedLargeBodyAnnouncesClose(t *testing.T) {
+	server := httptest.NewServer(Routes(http.NotFoundHandler(), NewProxy(&refusingE2B{}, "sandboxd.test", "127.0.0.1"), http.NotFoundHandler()))
+	defer server.Close()
+	client := server.Client()
+	send := func(size int, chunked bool) *http.Response {
+		t.Helper()
+		var body io.Reader = strings.NewReader(strings.Repeat("x", size))
+		if chunked {
+			body = io.MultiReader(body) // hides the length
+		}
+		request, err := http.NewRequest(http.MethodPost, server.URL+"/files", body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		request.Header.Set("E2b-Sandbox-Id", e2bID)
+		request.Header.Set("E2b-Sandbox-Port", strconv.Itoa(EnvdPort))
+		request.Header.Set("X-Access-Token", e2bToken)
+		response, err := client.Do(request)
+		if err != nil {
+			t.Fatalf("%d bytes, chunked %t: %v", size, chunked, err)
+		}
+		_, _ = io.Copy(io.Discard, response.Body)
+		_ = response.Body.Close()
+		if response.StatusCode != http.StatusBadGateway {
+			t.Fatalf("%d bytes, chunked %t: %d", size, chunked, response.StatusCode)
+		}
+		return response
+	}
+	for range 20 {
+		for _, c := range []struct {
+			size    int
+			chunked bool
+			close   bool
+		}{{100 << 10, false, false}, {300 << 10, false, true}, {1 << 20, false, true}, {300 << 10, true, true}} {
+			if got := send(c.size, c.chunked).Close; got != c.close {
+				t.Fatalf("%d bytes, chunked %t: announced close %t, want %t", c.size, c.chunked, got, c.close)
+			}
+		}
+	}
+}
+
 // envd may start its answer to a plain call (an upload, a unary RPC) while
 // the request body is still being forwarded. net/http by default closes that
 // body when it writes the answer's head, which ended the upstream exchange and
