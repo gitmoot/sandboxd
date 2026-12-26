@@ -18,6 +18,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -322,9 +323,18 @@ func (p *Proxy) serve(w http.ResponseWriter, r *http.Request) bool {
 // never waits on it while its body is drained. A hijacked connection (an
 // upgraded stream, such as a WebSocket, which has already ended) belongs to
 // the proxy and is left alone: flushing it would panic.
+//
+// That Close gives up on a body with more than maxDrainBytes left and drops
+// the connection. Outside full-duplex mode net/http announces this; here
+// duplexWriter does, so a client never reuses a connection about to close.
 func serveFullDuplex(proxy http.Handler, w http.ResponseWriter, r *http.Request) {
 	_ = http.NewResponseController(w).EnableFullDuplex()
-	tracked := &hijackTracker{ResponseWriter: w}
+	tracked := &duplexWriter{ResponseWriter: w}
+	if r.ProtoMajor == 1 && r.Body != nil && r.Body != http.NoBody {
+		tracked.body = &countedBody{ReadCloser: r.Body, length: r.ContentLength}
+		r = r.WithContext(r.Context())
+		r.Body = tracked.body
+	}
 	proxy.ServeHTTP(tracked, r)
 	if tracked.hijacked {
 		return
@@ -333,15 +343,56 @@ func serveFullDuplex(proxy http.Handler, w http.ResponseWriter, r *http.Request)
 	_ = r.Body.Close()
 }
 
-// hijackTracker records whether the handler hijacked the connection. It
-// implements Hijack itself, so http.ResponseController reaches it before
-// unwrapping; everything else unwraps to the server's ResponseWriter.
-type hijackTracker struct {
+// maxDrainBytes is net/http's maxPostHandlerReadBytes: the most it reads of
+// an unread request body to keep the connection.
+const maxDrainBytes = 256 << 10
+
+// countedBody counts what is read of a request body. The proxy's transport
+// may still read it while the response is written.
+type countedBody struct {
+	io.ReadCloser
+	length int64 // declared, or -1
+	read   atomic.Int64
+	ended  atomic.Bool
+}
+
+func (b *countedBody) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	b.read.Add(int64(n))
+	if err == io.EOF {
+		b.ended.Store(true)
+	}
+	return n, err
+}
+
+// mayDrop reports whether net/http may drop the connection over what is
+// still unread. With no declared length that is unknown until the end.
+func (b *countedBody) mayDrop() bool {
+	if b.length < 0 {
+		return !b.ended.Load()
+	}
+	return b.length-b.read.Load() > maxDrainBytes
+}
+
+// duplexWriter announces "Connection: close" with the response's head when
+// the unread request body may cost the connection, and records whether the
+// handler hijacked it. It implements Hijack itself, so
+// http.ResponseController reaches it before unwrapping; everything else
+// unwraps to the server's ResponseWriter.
+type duplexWriter struct {
 	http.ResponseWriter
+	body     *countedBody // nil: no body, or not HTTP/1
 	hijacked bool
 }
 
-func (h *hijackTracker) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+func (h *duplexWriter) WriteHeader(status int) {
+	if status >= 200 && h.body != nil && h.body.mayDrop() {
+		h.Header().Set("Connection", "close")
+	}
+	h.ResponseWriter.WriteHeader(status)
+}
+
+func (h *duplexWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 	conn, rw, err := http.NewResponseController(h.ResponseWriter).Hijack()
 	if err == nil {
 		h.hijacked = true
@@ -349,7 +400,7 @@ func (h *hijackTracker) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 	return conn, rw, err
 }
 
-func (h *hijackTracker) Unwrap() http.ResponseWriter { return h.ResponseWriter }
+func (h *duplexWriter) Unwrap() http.ResponseWriter { return h.ResponseWriter }
 
 const unauthorizedEnvd = "unauthorized access, please provide a valid access token or method signing if supported"
 
