@@ -76,7 +76,12 @@ type Handler struct {
 	streams  sync.WaitGroup
 
 	// holders is, by tagged command, the stream that attached to it last,
-	// until that stream ends.
+	// until that stream ends. The order is that in which the guest's start
+	// frames are handled here, not the guest's own: an old stream that
+	// fails before its successor's start is handled still destroys the
+	// sandbox, and of two attaches at the same moment the wrong one may
+	// count as the last, whose failure then keeps the sandbox until its end
+	// time.
 	holdersMu sync.Mutex
 	holders   map[taggedCommand]*eventWriter
 }
@@ -516,10 +521,11 @@ func (h *Handler) stream(r *http.Request, id, token string, stream *eventWriter,
 		}
 	}
 	code, err := run(ctx, &outputWriter{stream: stream, kind: "stdout"}, &outputWriter{stream: stream, kind: "stderr"}, onStart)
-	if replaced := started && tag != "" && !h.letGo(command, stream); replaced && err != nil {
-		// However this stream failed, the process and the sandbox belong to
-		// the newer one. A stream blocked on a client that is gone fails to
-		// write and never reads the guest's ErrReplaced.
+	if replaced := started && tag != "" && !h.letGo(command, stream); replaced && err != nil && !errors.Is(err, vm.ErrFirewallLost) {
+		// Unless the VM is lost, the process and the sandbox belong to the
+		// newer stream, however this one failed. A stream blocked on a
+		// client that is gone fails to write and never reads the guest's
+		// ErrReplaced.
 		err = guestagent.ErrReplaced
 	}
 	// A refusal reached the guest, which kept its commands as they were,

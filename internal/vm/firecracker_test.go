@@ -1269,6 +1269,27 @@ func TestFirecrackerReplacedStreamWinsOverEndedContext(t *testing.T) {
 	}
 }
 
+// A stream that ended with ErrReplaced while the firewall was lost reports
+// the loss: the VM is gone, so nothing was kept.
+func TestFirecrackerFirewallLossWinsOverReplaced(t *testing.T) {
+	d, host, cfg := newTestFirecracker(t)
+	ctx := context.Background()
+	if _, err := d.Create(ctx, Spec{ID: fcTestID, Image: cfg.Images[0], Network: "sbx0", CPUs: 1, MemoryMiB: 512}); err != nil {
+		t.Fatal(err)
+	}
+	_, err := d.streamAgent(ctx, fcTestID, func(ctx context.Context, _ net.Conn) (int, error) {
+		_ = host.RemoveFirewall(ctx)
+		select {
+		case <-ctx.Done(): // the monitor saw the loss
+		case <-time.After(10 * time.Second):
+		}
+		return 0, guestagent.ErrReplaced
+	})
+	if !errors.Is(err, ErrFirewallLost) {
+		t.Fatalf("err = %v", err)
+	}
+}
+
 // A VM's agent features do not change while it lives: the driver asks for
 // FeatureAttach once, not with a dial and ping before every tagged Run or
 // Attach.
