@@ -110,12 +110,12 @@ The other refusals of these routes name their cause in `X-Sandboxd-Refusal` too.
 | `memory-floor` | `503` | the worker host is below its memory floor; no VM was started | yes |
 | `worker-unavailable` | `503` | no compatible worker is online, or a local-only sandbox (volume, egress policy) needs the unavailable local worker | yes |
 | `launch-failed` | `503` | the VM, its envd, the template's readiness or a resume failed; the sandbox is gone or being reconciled away | yes, as a new attempt |
-| `state-unavailable` | `503` | the ledger could not be read or written | yes |
+| `state-unavailable` | `503` | the ledger or the volumes could not be read or written, or the sandbox could not be observed on its worker | yes |
 | `paused` | `409` | the sandbox is paused, being paused or being resumed (envd, guest ports, tunnels; `502` on envd's `GET /health`); its own credentials are valid | after a resume, or create it with `autoResume` |
 | `paused-capacity` | `409` | a pause found `-max-paused` sandboxes paused already (`paused sandbox capacity exhausted`); the sandbox keeps running | yes, once a paused sandbox is resumed or killed |
-| `service-closing` | `503` | the gateway is shutting down (resume) | after the restart |
+| `service-closing` | `503` | the gateway is shutting down (pause, resume) | after the restart |
 
-Other `409`s, such as `sandbox owner conflict: stale or duplicate job attempt` or a volume in use, carry no header: retrying the same request cannot succeed.
+Other `409`s, such as `sandbox owner conflict: stale or duplicate job attempt`, a volume in use or a sandbox being paused or resumed, carry no header.
 
 ### Not supported
 

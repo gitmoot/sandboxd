@@ -57,7 +57,7 @@ func (s *Service) pausable(w http.ResponseWriter, r *http.Request, id string) bo
 	}
 	row, m, err := s.present(r.Context(), id)
 	if err != nil {
-		s.fail(w, ProfileE2B, statusFor(err), fmt.Sprintf("sandbox %q unavailable", id))
+		s.writeRefusal(w, ProfileE2B, presentRefusal(err, id))
 		return false
 	}
 	if profile := rowProfile(row.Profile); profile != ProfileE2B {
@@ -89,7 +89,7 @@ func (s *Service) pause(w http.ResponseWriter, r *http.Request, id string) {
 	s.mu.Lock()
 	if s.closing {
 		s.mu.Unlock()
-		s.fail(w, ProfileE2B, http.StatusServiceUnavailable, "service closing")
+		s.writeRefusal(w, ProfileE2B, errServiceClosing)
 		return
 	}
 	row, err := s.ledger.Get(r.Context(), id)
@@ -111,7 +111,7 @@ func (s *Service) pause(w http.ResponseWriter, r *http.Request, id string) {
 		_, paused, err := s.localPlaces(r.Context())
 		if err != nil {
 			s.mu.Unlock()
-			s.fail(w, ProfileE2B, http.StatusServiceUnavailable, "sandbox state unavailable")
+			s.writeRefusal(w, ProfileE2B, stateUnavailable)
 			return
 		}
 		if paused >= s.cfg.MaxPaused {
@@ -123,7 +123,7 @@ func (s *Service) pause(w http.ResponseWriter, r *http.Request, id string) {
 	}
 	if err := s.setState(r.Context(), id, "pausing"); err != nil {
 		s.mu.Unlock()
-		s.fail(w, ProfileE2B, http.StatusServiceUnavailable, "sandbox state unavailable")
+		s.writeRefusal(w, ProfileE2B, stateUnavailable)
 		return
 	}
 	s.markBusy(id)
@@ -255,7 +255,7 @@ func (s *Service) resumeRow(ctx context.Context, id string, ttl time.Duration, a
 	s.mu.Lock()
 	if s.closing {
 		s.mu.Unlock()
-		return store.Row{}, &refusal{status: http.StatusServiceUnavailable, message: "service closing", code: refusalServiceClosing}
+		return store.Row{}, errServiceClosing
 	}
 	row, err := s.ledger.Get(ctx, id)
 	switch {
@@ -309,11 +309,11 @@ func (s *Service) resumeRow(ctx context.Context, id string, ttl time.Duration, a
 		}
 		switch {
 		case errors.Is(resumeErr, vm.ErrMemoryPressure):
-			return store.Row{}, &refusal{status: http.StatusServiceUnavailable, message: "worker host memory is below its floor; retry later", code: refusalMemoryFloor}
+			return store.Row{}, errMemoryFloor
 		case errors.Is(resumeErr, vm.ErrNotPaused):
 			return store.Row{}, &refusal{status: http.StatusConflict, message: fmt.Sprintf("sandbox %q is not paused", id)}
 		default:
-			return store.Row{}, &refusal{status: http.StatusServiceUnavailable, message: "sandbox resume failed", code: refusalLaunchFailed}
+			return store.Row{}, errResumeFailed
 		}
 	}
 	if autoPause != nil {

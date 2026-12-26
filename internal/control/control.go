@@ -892,7 +892,7 @@ func (s *Service) launch(ctx context.Context, row *store.Row, place placement) e
 			return &refusal{status: http.StatusInternalServerError, message: "template image does not support this sandbox's hardening or volume; the operator must rebuild it"}
 		case errors.Is(err, vm.ErrMemoryPressure):
 			// The worker's memory floor: retryable once guests go away.
-			return &refusal{status: http.StatusServiceUnavailable, message: "worker host memory is below its floor; retry later", code: refusalMemoryFloor}
+			return errMemoryFloor
 		}
 		return errLaunch
 	}

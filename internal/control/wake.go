@@ -98,7 +98,7 @@ func (s *Service) wakeOnce(ctx context.Context, id string) error {
 	for {
 		row, m, err := s.present(ctx, id)
 		if err != nil {
-			return &envd.Refusal{Status: statusFor(err), Message: fmt.Sprintf("sandbox %q unavailable", id)}
+			return presentRefusal(err, id).envd()
 		}
 		switch row.State {
 		case "running":
@@ -107,9 +107,7 @@ func (s *Service) wakeOnce(ctx context.Context, id string) error {
 			if s.pauser == nil || !m.local {
 				return errSandboxPaused
 			}
-			ttl, _ := s.ttl(min(int64(defaultTimeout), int64(s.cfg.MaxTTL/time.Second)))
-			_, err := s.resumeRow(ctx, id, ttl, nil)
-			var ref *refusal
+			_, err := s.resumeRow(ctx, id, s.defaultTTL(), nil)
 			switch {
 			case err == nil, errors.Is(err, errResumeRunning):
 				return nil
@@ -121,14 +119,9 @@ func (s *Service) wakeOnce(ctx context.Context, id string) error {
 				continue
 			case errors.Is(err, sql.ErrNoRows):
 				return &envd.Refusal{Status: http.StatusNotFound, Message: fmt.Sprintf("sandbox %q not found", id)}
-			case errors.As(err, &ref):
-				refused := &envd.Refusal{Status: ref.status, Code: ref.code, Message: ref.message}
-				if ref.code == refusalDraining {
-					refused.RetryAfter = drainRetryAfter
-				}
-				return refused
+			default:
+				return launchRefusal(err).envd()
 			}
-			return &envd.Refusal{Status: http.StatusServiceUnavailable, Code: refusalStateUnavailable, Message: stateUnavailable.message}
 		default: // pausing or resuming
 			if err := s.settle(ctx, id); err != nil {
 				return err

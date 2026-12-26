@@ -324,9 +324,11 @@ func (p *Proxy) serve(w http.ResponseWriter, r *http.Request) bool {
 // upgraded stream, such as a WebSocket, which has already ended) belongs to
 // the proxy and is left alone: flushing it would panic.
 //
-// That Close gives up on a body with more than maxDrainBytes left and drops
+// That Close gives up on a body with maxDrainBytes or more left and drops
 // the connection. Outside full-duplex mode net/http announces this; here
-// duplexWriter does, so a client never reuses a connection about to close.
+// duplexWriter does, so a client never reuses a connection about to close. A
+// chunked body whose end was not read counts as one, however small: its rest
+// is unknown.
 func serveFullDuplex(proxy http.Handler, w http.ResponseWriter, r *http.Request) {
 	_ = http.NewResponseController(w).EnableFullDuplex()
 	tracked := &duplexWriter{ResponseWriter: w}
@@ -371,7 +373,7 @@ func (b *countedBody) mayDrop() bool {
 	if b.length < 0 {
 		return !b.ended.Load()
 	}
-	return b.length-b.read.Load() > maxDrainBytes
+	return b.length-b.read.Load() >= maxDrainBytes
 }
 
 // duplexWriter announces "Connection: close" with the response's head when

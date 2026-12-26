@@ -216,7 +216,7 @@ func TestRefusedLargeBodyAnnouncesClose(t *testing.T) {
 			size    int
 			chunked bool
 			close   bool
-		}{{100 << 10, false, false}, {300 << 10, false, true}, {1 << 20, false, true}, {300 << 10, true, true}} {
+		}{{100 << 10, false, false}, {256<<10 - 1, false, false}, {256 << 10, false, true}, {1 << 20, false, true}, {10, true, true}, {300 << 10, true, true}} {
 			if got := send(c.size, c.chunked).Close; got != c.close {
 				t.Fatalf("%d bytes, chunked %t: announced close %t, want %t", c.size, c.chunked, got, c.close)
 			}
