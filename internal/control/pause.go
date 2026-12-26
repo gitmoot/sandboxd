@@ -138,7 +138,7 @@ func (s *Service) pause(w http.ResponseWriter, r *http.Request, id string) {
 		case errors.Is(err, vm.ErrNotRunning):
 			s.fail(w, ProfileE2B, http.StatusConflict, fmt.Sprintf("sandbox %q is not running", id))
 		default:
-			s.fail(w, ProfileE2B, http.StatusServiceUnavailable, "sandbox pause failed")
+			s.writeRefusal(w, ProfileE2B, errPauseFailed)
 		}
 		return
 	}

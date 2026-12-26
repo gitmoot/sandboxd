@@ -346,7 +346,8 @@ func serveFullDuplex(proxy http.Handler, w http.ResponseWriter, r *http.Request)
 }
 
 // maxDrainBytes is net/http's maxPostHandlerReadBytes: the most it reads of
-// an unread request body to keep the connection.
+// an unread request body to keep the connection. With exactly that much
+// unread, Go before 1.26.11 drops the connection and later releases keep it.
 const maxDrainBytes = 256 << 10
 
 // countedBody counts what is read of a request body. The proxy's transport
