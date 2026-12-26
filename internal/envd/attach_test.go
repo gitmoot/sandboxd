@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -125,34 +126,94 @@ func (w *goneWriter) Write([]byte) (int, error) { return 0, errors.New("client g
 func (w *goneWriter) WriteHeader(int)           {}
 func (w *goneWriter) Flush()                    {}
 
-// A replaced stream keeps the sandbox even when its output could no longer
-// be written: over its output budget, or with its client gone and its
+// A replaced stream keeps the sandbox even with its client gone and its
 // request ended.
-func TestGuestConnectReplacedAfterOutputFailureKeepsSandbox(t *testing.T) {
-	for name, serve := range map[string]func(h *Handler){
-		"over budget": func(h *Handler) {
-			h.MaxOutputBytes = 4
-			w := httptest.NewRecorder()
-			h.ServeHTTP(w, processRequest(context.Background(), "Connect", `{"process":{"tag":"job-1"}}`))
-			if _, end := streamEvents(t, w.Body.Bytes()); !bytes.Contains(end, []byte(`"aborted"`)) {
-				t.Fatalf("over budget: end=%s", end)
-			}
-		},
-		"client gone": func(h *Handler) {
-			ctx, cancel := context.WithCancel(context.Background())
-			cancel()
-			h.ServeHTTP(&goneWriter{header: http.Header{}}, processRequest(ctx, "Connect", `{"process":{"tag":"job-1"}}`))
-		},
+func TestGuestConnectReplacedWithClientGoneKeepsSandbox(t *testing.T) {
+	guest := &attachGuestFixture{replaced: true}
+	auth := abortRecorder{calls: make(chan string, 1)}
+	h := &Handler{Driver: guest, Authorizer: auth, GatewayHost: "mac.private.test"}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	h.ServeHTTP(&goneWriter{header: http.Header{}}, processRequest(ctx, "Connect", `{"process":{"tag":"job-1"}}`))
+	if guest.got.Tag != "job-1" {
+		t.Fatal("the stream never reached the guest")
+	}
+	if len(auth.calls) != 0 {
+		t.Fatal("a replaced stream aborted the sandbox")
+	}
+}
+
+// blockedGuest attaches streams that write one chunk of output when told to
+// and end, as the real client does, with the writer's own error.
+type blockedGuest struct {
+	guestFixture
+	attached chan chan struct{} // per Attach, once started: close it to write
+}
+
+func (g *blockedGuest) Attachable(context.Context, string) error { return nil }
+
+func (g *blockedGuest) Attach(_ context.Context, _ string, attachment vm.Attachment, stdout, _ io.Writer) (int, error) {
+	attachment.OnStart(123)
+	write := make(chan struct{})
+	g.attached <- write
+	<-write
+	_, err := stdout.Write([]byte("0123456789"))
+	return 0, err
+}
+
+// A stream whose output cannot be written destroys the sandbox, unless a
+// newer stream took its command over meanwhile, whether that one still runs
+// or already ended. A stream of another tag takes nothing over.
+func TestGuestOutputFailureAfterTakeoverKeepsSandbox(t *testing.T) {
+	for _, c := range []struct {
+		name       string
+		newer      string // the tag of the newer stream
+		newerEnded bool
+		aborts     int
+	}{
+		{"no newer stream", "", false, 1},
+		{"another command", "job-2", false, 1},
+		{"taken over", "job-1", false, 0},
+		{"taken over by a stream that ended", "job-1", true, 0},
 	} {
-		guest := &attachGuestFixture{replaced: true}
-		auth := abortRecorder{calls: make(chan string, 1)}
-		serve(&Handler{Driver: guest, Authorizer: auth, GatewayHost: "mac.private.test"})
-		if guest.got.Tag != "job-1" {
-			t.Fatalf("%s: the stream never reached the guest", name)
-		}
-		if len(auth.calls) != 0 {
-			t.Fatalf("%s: a replaced stream aborted the sandbox", name)
-		}
+		t.Run(c.name, func(t *testing.T) {
+			guest := &blockedGuest{attached: make(chan chan struct{})}
+			auth := abortRecorder{calls: make(chan string, 2)}
+			h := &Handler{Driver: guest, Authorizer: auth, GatewayHost: "mac.private.test"}
+			connect := func(w http.ResponseWriter, tag string) (write, ended chan struct{}) {
+				ended = make(chan struct{})
+				go func() {
+					defer close(ended)
+					h.ServeHTTP(w, processRequest(context.Background(), "Connect", `{"process":{"tag":"`+tag+`"}}`))
+				}()
+				return <-guest.attached, ended
+			}
+			oldWrite, oldEnded := connect(&goneWriter{header: http.Header{}}, "job-1")
+			finishNewer := func() {}
+			if c.newer != "" {
+				answer := httptest.NewRecorder()
+				write, ended := connect(answer, c.newer)
+				finishNewer = sync.OnceFunc(func() {
+					close(write)
+					<-ended
+					if _, end := streamEvents(t, answer.Body.Bytes()); string(end) != "{}" {
+						t.Errorf("newer stream ended with %s", end)
+					}
+				})
+			}
+			if c.newerEnded {
+				finishNewer()
+			}
+			close(oldWrite)
+			<-oldEnded
+			if len(auth.calls) != c.aborts {
+				t.Errorf("%d aborts, want %d", len(auth.calls), c.aborts)
+			}
+			finishNewer()
+			if len(h.holders) != 0 {
+				t.Errorf("holders left: %v", h.holders)
+			}
+		})
 	}
 }
 

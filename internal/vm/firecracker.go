@@ -1457,10 +1457,11 @@ func (d *FirecrackerDriver) Run(ctx context.Context, id string, command Command,
 
 // streamAgent runs one command stream (an exec or an attach) on its own
 // agent connection to VM id, under the firewall monitor for the whole
-// stream: a firewall loss destroys the VM and cuts the stream. A tagged
-// command's refusal (guestagent.TaggedRefusal, e.g. ErrReplaced) is returned
-// even when ctx ended meanwhile: the guest kept its commands, and a caller
-// must not take the stream for a cancelled one.
+// stream: a firewall loss destroys the VM and cuts the stream, and is
+// reported before anything else. A tagged command's refusal
+// (guestagent.TaggedRefusal, e.g. ErrReplaced) is returned even when ctx
+// ended meanwhile: the guest kept its commands, and a caller must not take
+// the stream for a cancelled one.
 func (d *FirecrackerDriver) streamAgent(ctx context.Context, id string, stream func(context.Context, net.Conn) (int, error)) (int, error) {
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -1476,16 +1477,16 @@ func (d *FirecrackerDriver) streamAgent(ctx context.Context, id string, stream f
 	})
 	code, err := stream(runCtx, conn)
 	unwatch()
+	select {
+	case gateErr := <-failed:
+		return 0, fmt.Errorf("firewall lost during guest execution: %w", gateErr)
+	default:
+	}
 	if guestagent.TaggedRefusal(err) {
 		return 0, err
 	}
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		return 0, ctxErr
-	}
-	select {
-	case gateErr := <-failed:
-		return 0, fmt.Errorf("firewall lost during guest execution: %w", gateErr)
-	default:
 	}
 	if err != nil {
 		return 0, err

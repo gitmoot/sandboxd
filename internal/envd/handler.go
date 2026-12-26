@@ -74,6 +74,35 @@ type Handler struct {
 	detached bool
 	closing  chan struct{}
 	streams  sync.WaitGroup
+
+	// holders is, by tagged command, the stream that attached to it last,
+	// until that stream ends.
+	holdersMu sync.Mutex
+	holders   map[taggedCommand]*eventWriter
+}
+
+type taggedCommand struct{ sandbox, tag string }
+
+// hold records stream as command's latest.
+func (h *Handler) hold(command taggedCommand, stream *eventWriter) {
+	h.holdersMu.Lock()
+	defer h.holdersMu.Unlock()
+	if h.holders == nil {
+		h.holders = make(map[taggedCommand]*eventWriter)
+	}
+	h.holders[command] = stream
+}
+
+// letGo ends stream's hold and reports whether it still had it: false once
+// a newer stream took the command over.
+func (h *Handler) letGo(command taggedCommand, stream *eventWriter) bool {
+	h.holdersMu.Lock()
+	defer h.holdersMu.Unlock()
+	if h.holders[command] != stream {
+		return false
+	}
+	delete(h.holders, command)
+	return true
 }
 
 // Detach ends every running process stream without cancelling its
@@ -474,20 +503,27 @@ func (h *Handler) stream(r *http.Request, id, token string, stream *eventWriter,
 		}
 	}()
 	started := false
+	command := taggedCommand{id, tag}
 	onStart := func(pid int) {
 		if pid > 0 {
 			started = true
 			start := map[string]any{"pid": pid}
 			if tag != "" {
 				start["tag"] = tag
+				h.hold(command, stream)
 			}
 			_ = stream.event(map[string]any{"event": map[string]any{"start": start}})
 		}
 	}
 	code, err := run(ctx, &outputWriter{stream: stream, kind: "stdout"}, &outputWriter{stream: stream, kind: "stderr"}, onStart)
+	if replaced := started && tag != "" && !h.letGo(command, stream); replaced && err != nil {
+		// However this stream failed, the process and the sandbox belong to
+		// the newer one. A stream blocked on a client that is gone fails to
+		// write and never reads the guest's ErrReplaced.
+		err = guestagent.ErrReplaced
+	}
 	// A refusal reached the guest, which kept its commands as they were,
-	// even if the caller went away meanwhile or its output could no longer
-	// be written (a replaced stream's client is often gone).
+	// even if the caller went away meanwhile.
 	for _, refusal := range refusals {
 		if errors.Is(err, refusal.err) {
 			_ = stream.errorFrame(refusal.code, refusal.message)
