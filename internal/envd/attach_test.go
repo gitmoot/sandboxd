@@ -148,6 +148,7 @@ func TestGuestConnectReplacedWithClientGoneKeepsSandbox(t *testing.T) {
 type blockedGuest struct {
 	guestFixture
 	attached chan chan struct{} // per Attach, once started: close it to write
+	lost     bool               // Attach then ends with ErrFirewallLost instead
 }
 
 func (g *blockedGuest) Attachable(context.Context, string) error { return nil }
@@ -157,24 +158,30 @@ func (g *blockedGuest) Attach(_ context.Context, _ string, attachment vm.Attachm
 	write := make(chan struct{})
 	g.attached <- write
 	<-write
+	if g.lost {
+		return 0, vm.ErrFirewallLost
+	}
 	_, err := stdout.Write([]byte("0123456789"))
 	return 0, err
 }
 
 // A stream whose output cannot be written destroys the sandbox, unless a
 // newer stream took its command over meanwhile, whether that one still runs
-// or already ended. A stream of another tag takes nothing over.
+// or already ended. A stream of another tag takes nothing over, and a lost
+// firewall destroys the sandbox in any case.
 func TestGuestOutputFailureAfterTakeoverKeepsSandbox(t *testing.T) {
 	for _, c := range []struct {
 		name       string
 		newer      string // the tag of the newer stream
 		newerEnded bool
+		lost       bool // the firewall, once the newer stream ended
 		aborts     int
 	}{
-		{"no newer stream", "", false, 1},
-		{"another command", "job-2", false, 1},
-		{"taken over", "job-1", false, 0},
-		{"taken over by a stream that ended", "job-1", true, 0},
+		{"no newer stream", "", false, false, 1},
+		{"another command", "job-2", false, false, 1},
+		{"taken over", "job-1", false, false, 0},
+		{"taken over by a stream that ended", "job-1", true, false, 0},
+		{"taken over, then the firewall is lost", "job-1", true, true, 1},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			guest := &blockedGuest{attached: make(chan chan struct{})}
@@ -204,6 +211,7 @@ func TestGuestOutputFailureAfterTakeoverKeepsSandbox(t *testing.T) {
 			if c.newerEnded {
 				finishNewer()
 			}
+			guest.lost = c.lost
 			close(oldWrite)
 			<-oldEnded
 			if len(auth.calls) != c.aborts {
