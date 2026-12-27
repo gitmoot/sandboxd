@@ -148,6 +148,24 @@ func TestE2BRefusalsNameTheCause(t *testing.T) {
 	driver.pauseError = errors.New("snapshot failed")
 	expect("failed pause", "pause-failed", request(t, s, http.MethodPost, "/sandboxes/"+id+"/pause", nil))
 	driver.pauseError = nil
+
+	// The driver pauses the VM, but the ledger cannot record it.
+	unrecorded := newPausingDriver()
+	unrecorded.entered, unrecorded.release = make(chan struct{}, 1), make(chan struct{})
+	u := openAt(t, filepath.Join(t.TempDir(), "ledger.sqlite"), unrecorded, mixedConfig(e2bBase, 1))
+	lost := createE2B(t, u, map[string]any{"templateID": "base"}).ID
+	answer := make(chan *httptest.ResponseRecorder, 1)
+	go func() { answer <- request(t, u, http.MethodPost, "/sandboxes/"+lost+"/pause", nil) }()
+	<-unrecorded.entered
+	u.mu.Lock()
+	err := u.setState(t.Context(), lost, "unknown")
+	u.mu.Unlock()
+	close(unrecorded.release)
+	if err != nil {
+		t.Fatal(err)
+	}
+	expect("pause the ledger did not record", "pause-unrecorded", <-answer)
+
 	expectStatus(t, s, http.MethodPost, "/sandboxes/"+id+"/pause", nil, http.StatusNoContent)
 	driver.mu.Lock()
 	driver.listError = errors.New("worker offline")

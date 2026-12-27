@@ -114,6 +114,7 @@ The other refusals of these routes name their cause in `X-Sandboxd-Refusal` too.
 | `paused` | `409` | the sandbox is paused, being paused or being resumed (envd, guest ports, tunnels; `502` on envd's `GET /health`); its own credentials are valid | after a resume, or create it with `autoResume` |
 | `paused-capacity` | `409` | a pause found `-max-paused` sandboxes paused already (`paused sandbox capacity exhausted`); the sandbox keeps running | yes, once a paused sandbox is resumed or killed |
 | `pause-failed` | `503` | the worker could not pause the sandbox; it keeps running, unless the attempt stopped its VM, which ends it | yes |
+| `pause-unrecorded` | `503` | the worker paused the sandbox, but the ledger could not record it; the sandbox is lost and being reconciled away | no; create a new sandbox |
 | `service-closing` | `503` | the gateway is shutting down (pause, resume) | after the restart |
 
 Other `409`s, such as `sandbox owner conflict: stale or duplicate job attempt`, a volume in use or a sandbox being paused or resumed, carry no header.

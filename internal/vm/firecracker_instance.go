@@ -8,8 +8,10 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"log"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 
@@ -161,7 +163,37 @@ func (d *FirecrackerDriver) Claim() error {
 		}
 	}
 	d.claim = file
+	for _, overlap := range subIDOverlaps([]string{"/etc/subuid", "/etc/subgid"}, low, high) {
+		log.Printf("WARNING: Firecracker UIDs %d-%d are also reserved by %s: that user's containers can share a UID with a VM, "+
+			"and firewall rules for that range hit guests; move one of the two ranges", low, high, overlap)
+	}
 	return nil
+}
+
+// subIDOverlaps lists the entries of the subordinate ID files (name:start:count
+// lines) that cover any ID in low-high. It only feeds a warning, so files and
+// lines it cannot read are skipped.
+func subIDOverlaps(files []string, low, high int) []string {
+	var overlaps []string
+	for _, file := range files {
+		data, err := os.ReadFile(file)
+		if err != nil {
+			continue
+		}
+		for line := range strings.Lines(string(data)) {
+			line = strings.TrimSpace(line)
+			fields := strings.Split(line, ":")
+			if len(fields) != 3 {
+				continue
+			}
+			start, errStart := strconv.Atoi(fields[1])
+			count, errCount := strconv.Atoi(fields[2])
+			if errStart == nil && errCount == nil && count > 0 && start <= high && start+count-1 >= low {
+				overlaps = append(overlaps, fmt.Sprintf("%s (%s)", line, file))
+			}
+		}
+	}
+	return overlaps
 }
 
 // lockClaim opens and locks path, returning the claim's previous contents.

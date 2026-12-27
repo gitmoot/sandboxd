@@ -136,6 +136,9 @@ const (
 	refusalPausedCapacity = "paused-capacity"
 	// refusalPauseFailed is a pause the driver could not carry out.
 	refusalPauseFailed = "pause-failed"
+	// refusalPauseUnrecorded is a pause the driver carried out but the ledger
+	// did not record: reconciliation destroys the sandbox.
+	refusalPauseUnrecorded = "pause-unrecorded"
 )
 
 var (
@@ -148,7 +151,8 @@ var (
 	errMemoryFloor  = &refusal{status: http.StatusServiceUnavailable, message: "worker host memory is below its floor; retry later", code: refusalMemoryFloor}
 	errResumeFailed = &refusal{status: http.StatusServiceUnavailable, message: "sandbox resume failed", code: refusalLaunchFailed}
 
-	errPauseFailed = &refusal{status: http.StatusServiceUnavailable, message: "sandbox pause failed", code: refusalPauseFailed}
+	errPauseFailed     = &refusal{status: http.StatusServiceUnavailable, message: "sandbox pause failed", code: refusalPauseFailed}
+	errPauseUnrecorded = &refusal{status: http.StatusServiceUnavailable, message: "sandbox pause was not recorded; the sandbox is lost", code: refusalPauseUnrecorded}
 	// The 503s below share the historical "sandbox state unavailable" text;
 	// only the code names the cause. stateUnavailable: state could not be
 	// read or written.
