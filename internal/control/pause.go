@@ -130,9 +130,13 @@ func (s *Service) pause(w http.ResponseWriter, r *http.Request, id string) {
 	s.lifecycle.Add(1)
 	s.mu.Unlock()
 	defer s.lifecycle.Done()
-	if err := errors.Join(s.pauseRow(context.WithoutCancel(r.Context()), row, true)); err != nil {
+	pauseErr, settleErr := s.pauseRow(context.WithoutCancel(r.Context()), row, true)
+	if err := errors.Join(pauseErr, settleErr); err != nil {
 		log.Printf("sandbox %s: pause failed: %v", id, err)
 		switch {
+		case pauseErr == nil:
+			// Paused, but not recorded: reconciliation destroys it.
+			s.writeRefusal(w, ProfileE2B, stateUnavailable)
 		case errors.Is(err, vm.ErrImageTooOld):
 			s.fail(w, ProfileE2B, http.StatusInternalServerError, "template image does not support pause; the operator must rebuild it")
 		case errors.Is(err, vm.ErrNotRunning):

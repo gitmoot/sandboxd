@@ -304,6 +304,24 @@ func TestFirecrackerClaimsAssumeUnclaimedDefault(t *testing.T) {
 	}
 }
 
+// TestSubIDOverlaps: an entry counts when it shares even one ID with the
+// range; a neighbour, a malformed line and a missing file do not.
+func TestSubIDOverlaps(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "subuid")
+	const content = "below:2990000:10000\nfirst:2990000:10001\ninside:3000500:10\ncovers:2983584:65536\n" +
+		"last:3001999:1\nabove:3002000:65536\nempty:3000000:0\nbroken:x:5\n\n# comment\n"
+	if err := os.WriteFile(file, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var want []string
+	for _, line := range []string{"first:2990000:10001", "inside:3000500:10", "covers:2983584:65536", "last:3001999:1"} {
+		want = append(want, line+" ("+file+")")
+	}
+	if got := subIDOverlaps([]string{file + ".missing", file}, 3000000, 3001999); !slices.Equal(got, want) {
+		t.Fatalf("overlaps %q, want %q", got, want)
+	}
+}
+
 func TestFirecrackerClaimDirMustBePrivate(t *testing.T) {
 	dir := t.TempDir()
 	if err := os.Chmod(dir, 0o777); err != nil {

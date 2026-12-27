@@ -992,6 +992,11 @@ as it was and stop it cleanly, or remove the file after confirming none of
 its guests remain (no `sbx-<id>`/`sbi-<name>-<id>` namespaces in
 `ip netns`, no processes under its cgroup parent).
 
+An instance also logs a warning at startup, but still starts, when
+`/etc/subuid` or `/etc/subgid` reserves any of its UIDs for a user: that
+user's containers can then share a UID with a VM, and firewall rules for
+that range hit guests. Move one of the two ranges.
+
 A default daemon built before claims writes none. So while
 `/run/sandboxd-fc/default.json` is absent, a named instance also refuses
 the default root `/var/lib/sandboxd-fc`, the default UIDs 2900000-2901999
