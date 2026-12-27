@@ -164,7 +164,7 @@ func TestE2BRefusalsNameTheCause(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	expect("pause the ledger did not record", "state-unavailable", <-answer)
+	expect("pause the ledger did not record", "pause-unrecorded", <-answer)
 
 	expectStatus(t, s, http.MethodPost, "/sandboxes/"+id+"/pause", nil, http.StatusNoContent)
 	driver.mu.Lock()

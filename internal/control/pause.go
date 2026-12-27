@@ -135,8 +135,7 @@ func (s *Service) pause(w http.ResponseWriter, r *http.Request, id string) {
 		log.Printf("sandbox %s: pause failed: %v", id, err)
 		switch {
 		case pauseErr == nil:
-			// Paused, but not recorded: reconciliation destroys it.
-			s.writeRefusal(w, ProfileE2B, stateUnavailable)
+			s.writeRefusal(w, ProfileE2B, errPauseUnrecorded)
 		case errors.Is(err, vm.ErrImageTooOld):
 			s.fail(w, ProfileE2B, http.StatusInternalServerError, "template image does not support pause; the operator must rebuild it")
 		case errors.Is(err, vm.ErrNotRunning):
